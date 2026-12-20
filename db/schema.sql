@@ -56,3 +56,33 @@ CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
 CREATE INDEX IF NOT EXISTS idx_concepts_lesson ON concepts(lesson_id);
 CREATE INDEX IF NOT EXISTS idx_edges_prereq ON concept_edges(prerequisite_id);
 CREATE INDEX IF NOT EXISTS idx_edges_dependent ON concept_edges(dependent_id);
+
+
+-- ============================================================
+-- Migraciones seguras (idempotentes) para DBs existentes
+-- ============================================================
+ALTER TABLE courses
+  ADD COLUMN IF NOT EXISTS domain_profile TEXT NOT NULL DEFAULT 'quantitative';
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'courses_domain_profile_check'
+  ) THEN
+    ALTER TABLE courses
+      ADD CONSTRAINT courses_domain_profile_check
+      CHECK (domain_profile IN ('quantitative', 'procedural_code', 'argumentative', 'factual_systems'));
+  END IF;
+END $$;
+
+ALTER TABLE student_mastery
+  ADD COLUMN IF NOT EXISTS evidence JSONB NOT NULL DEFAULT '{"application_passed": false, "error_spot_passed": false, "transfer_passed": false, "post_jump_only": false}'::jsonb;
+
+ALTER TABLE student_mastery
+  ADD COLUMN IF NOT EXISTS uncertainty REAL NOT NULL DEFAULT 1.0;
+
+ALTER TABLE student_mastery
+  ADD COLUMN IF NOT EXISTS session_turns INT NOT NULL DEFAULT 0;
+
+ALTER TABLE student_mastery
+  ADD COLUMN IF NOT EXISTS last_flaw TEXT;

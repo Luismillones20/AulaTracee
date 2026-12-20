@@ -22,6 +22,10 @@
         <h2>Curso</h2>
         <span class="muted small" id="courseLabel"></span>
       </div>
+      <div class="course-row">
+        <select id="course-select" class="course-select" aria-label="Seleccionar curso"></select>
+        <button id="btnNewCourse" class="btn ghost small-btn" title="Crear nuevo curso">+ Nuevo curso</button>
+      </div>
       <div class="row">
         <button id="btnIndex" class="btn primary">Indexar clase actual</button>
         <button id="btnRefresh" class="btn ghost" title="Recargar grafo">↻</button>
@@ -32,16 +36,21 @@
     <section class="card">
       <div class="card-title-row">
         <h2>Estado del curso</h2>
-        <span class="muted small" id="graphMeta">0 conceptos</span>
+        <div class="row" style="margin-top:0; gap:6px;">
+          <span class="muted small" id="graphMeta">0 conceptos</span>
+          <button id="btnOpenMap" class="btn ghost small-btn" title="Abrir mapa completo">Ver mapa completo</button>
+        </div>
       </div>
-      <div id="graphList" class="graph-list">
+      <div id="miniGraph" class="mini-graph">
         <div class="muted small">Cargando grafo...</div>
       </div>
       <div class="legend">
-        <span class="dot dot-red"></span><span class="small muted">weak</span>
-        <span class="dot dot-gray"></span><span class="small muted">unknown</span>
         <span class="dot dot-green"></span><span class="small muted">mastered</span>
+        <span class="dot dot-red"></span><span class="small muted">weak</span>
+        <span class="dot dot-amber"></span><span class="small muted">reviewing</span>
+        <span class="dot dot-gray"></span><span class="small muted">unknown</span>
       </div>
+      <p class="muted small" id="miniGraphHint" style="margin:8px 0 0;">Tip: haz clic en un nodo para ver detalles. El mapa se actualiza al evaluar.</p>
     </section>
 
     <section class="card">
@@ -60,6 +69,7 @@
         <textarea id="answerInput" rows="4" placeholder="Escribe tu respuesta aquí..."></textarea>
         <div class="row">
           <button id="btnSubmitAnswer" class="btn primary">Enviar respuesta</button>
+          <button id="btnSkipQuestion" class="btn ghost" title="Cargar otra pregunta">Siguiente pregunta / Omitir</button>
         </div>
         <div id="evalResult" class="status"></div>
       </div>
@@ -83,7 +93,10 @@
         <div class="label">Dónde repasarlo</div>
         <p id="gapWhere" class="muted small"></p>
       </div>
-      <button id="btnJump" class="btn warning">Ir al minuto <span id="gapTime">00:00</span> de la Clase <span id="gapLessonOrder">-</span></button>
+      <div class="row">
+        <button id="btnJump" class="btn warning" style="flex:1;">Ir al minuto <span id="gapTime">00:00</span> de la Clase <span id="gapLessonOrder">-</span></button>
+        <button id="btnContinueAfterGap" class="btn secondary" style="flex:1;">Seguir avanzando (repasar después)</button>
+      </div>
       <div id="jumpStatus" class="status muted"></div>
 
       <div class="reeval" id="reevalBox">
@@ -92,6 +105,11 @@
         <textarea id="reevalInput" rows="3" placeholder="Tu respuesta corta..."></textarea>
         <div class="row">
           <button id="btnReeval" class="btn secondary">Re-evaluar prerrequisito</button>
+          <button id="btnRetryReeval" class="btn ghost">Reintentar</button>
+          <button id="btnContinueAfterReeval" class="btn ghost">Continuar con otro concepto</button>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <button id="btnSkipQuestionReeval" class="btn ghost">Siguiente pregunta / Omitir</button>
         </div>
         <div id="reevalResult" class="status"></div>
       </div>
@@ -102,6 +120,7 @@
       <span id="connectionStatus">●</span>
     </footer>
   </div>
+  <script src="graphRenderer.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>

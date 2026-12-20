@@ -1,22 +1,29 @@
 // AulaTrace Side Panel (MV3) - sin build
-const API_BASE = 'http://localhost:3003';
-const COURSE_ID = '11111111-1111-1111-1111-111111111111';
-const COURSE_NAME = 'Cálculo I - Demo';
+const API_BASE = localStorage.getItem('aulatrace_api_base') || 'http://localhost:3003';
+const DEFAULT_COURSE_ID = '11111111-1111-1111-1111-111111111111';
+const DEFAULT_COURSE_NAME = 'Cálculo I - Demo';
 
 const state = {
+  courses: [],
+  activeCourseId: DEFAULT_COURSE_ID,
+  activeCourseName: DEFAULT_COURSE_NAME,
   lessons: [],
   graph: { nodes: [], edges: [] },
   currentQuestion: null, // { lesson_id, concept_id, concept_name, prerequisite_id, prerequisite_name, question }
   currentGap: null,      // { concept_id, concept_name, lesson_title, lesson_order, video_url, timestamp_sec, exact_quote, visual_ocr }
   lastLessonId: null,
+  selectedNodeId: null,
+  lastQuestionConceptId: null,
+  skippedConceptIds: [],
 };
 
 // ---------- DOM ----------
 const $ = (id) => document.getElementById(id);
 const modePill = $('modePill');
 const courseLabel = $('courseLabel');
+const courseSelect = $('course-select');
 const indexStatus = $('indexStatus');
-const graphList = $('graphList');
+const miniGraph = $('miniGraph');
 const graphMeta = $('graphMeta');
 const lessonLabel = $('lessonLabel');
 const questionBox = $('questionBox');
@@ -39,7 +46,23 @@ const connectionStatus = $('connectionStatus');
 const apiBaseLabel = $('apiBaseLabel');
 
 apiBaseLabel.textContent = API_BASE;
-courseLabel.textContent = COURSE_NAME;
+
+// ---------- Storage ----------
+async function storageGet(key) {
+  try {
+    const r = await chrome.storage.local.get(key);
+    return r[key];
+  } catch (_) {
+    return undefined;
+  }
+}
+async function storageSet(obj) {
+  try {
+    await chrome.storage.local.set(obj);
+  } catch (_) {
+    // no-op
+  }
+}
 
 // ---------- Helpers ----------
 function setStatus(el, msg, type = '') {
@@ -52,12 +75,6 @@ function fmtTime(sec) {
   const m = Math.floor(s / 60);
   const r = s % 60;
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
-}
-
-function statusDotClass(status) {
-  if (status === 'mastered') return 'dot-green';
-  if (status === 'weak') return 'dot-red';
-  return 'dot-gray';
 }
 
 async function api(path, options = {}) {
@@ -82,22 +99,17 @@ async function getVideoInfoFromActiveTab() {
   const tab = await getActiveTab();
   if (!tab || !tab.id) throw new Error('No se encontró la pestaña activa.');
   if (!tab.url || !tab.url.includes('youtube.com/watch')) {
-    // devolvemos lo que haya para mostrar un error claro
     return { url: tab.url || '', title: tab.title || '', isYouTube: false, tabId: tab.id };
   }
-
-  // Intentar messaging al content script; si falla, inyectarlo
   try {
     const response = await chrome.tabs.sendMessage(tab.id, { type: 'GET_VIDEO_INFO' });
     if (response && response.ok) return { ...response, isYouTube: true, tabId: tab.id };
   } catch (_e) {
-    // fallback: inyectar content script y reintentar
     try {
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
       const response2 = await chrome.tabs.sendMessage(tab.id, { type: 'GET_VIDEO_INFO' });
       if (response2 && response2.ok) return { ...response2, isYouTube: true, tabId: tab.id };
     } catch (e2) {
-      // último fallback: usar URL del tab
       return { url: tab.url, title: (tab.title || '').replace(' - YouTube', ''), isYouTube: true, tabId: tab.id };
     }
   }
@@ -109,7 +121,6 @@ function pickLessonForUrl(url) {
   const normalize = (u) => {
     try {
       const x = new URL(u);
-      // Para youtube, comparamos video id
       const v = x.searchParams.get('v');
       if (v) return `youtube:v=${v}`;
       return x.origin + x.pathname;
@@ -121,33 +132,6 @@ function pickLessonForUrl(url) {
   return state.lessons.find((l) => normalize(l.video_url) === target) || null;
 }
 
-async function refreshLessons() {
-  try {
-    const data = await api(`/courses/${COURSE_ID}/lessons`);
-    state.lessons = data.lessons || [];
-    return state.lessons;
-  } catch (e) {
-    // no bloquear UI
-    console.warn('No se pudieron cargar lecciones', e);
-    return [];
-  }
-}
-
-async function refreshGraph() {
-  try {
-    const data = await api(`/courses/${COURSE_ID}/graph`);
-    state.graph = data;
-    renderGraph();
-    setConnection(true);
-    // también refrescar lecciones para mapeo URL -> lesson
-    await refreshLessons();
-  } catch (e) {
-    setConnection(false);
-    graphList.innerHTML = `<div class="muted small">No se pudo cargar el grafo: ${escapeHtml(e.message)}</div>`;
-    setStatus(indexStatus, `Error conectando al backend: ${e.message}`, 'error');
-  }
-}
-
 function escapeHtml(str = '') {
   return String(str)
     .replace(/&/g, '&amp;')
@@ -157,32 +141,152 @@ function escapeHtml(str = '') {
     .replace(/'/g, '&#039;');
 }
 
+function setConnection(ok) {
+  connectionStatus.textContent = ok ? '● conectado' : '● sin conexión';
+  connectionStatus.className = ok ? 'ok small' : 'bad small';
+}
+
+function clearQuestionAndGap({ keepLessonLabel = false } = {}) {
+  state.currentQuestion = null;
+  state.currentGap = null;
+  questionBox.classList.add('hidden');
+  gapCard.classList.add('hidden');
+  questionConcept.textContent = 'Concepto';
+  questionText.textContent = '';
+  answerInput.value = '';
+  reevalInput.value = '';
+  setStatus(evalResult, '', '');
+  setStatus(reevalResult, '', '');
+  setStatus(jumpStatus, '', '');
+  if (!keepLessonLabel) lessonLabel.textContent = 'lección actual';
+}
+
+function getActiveCourse() {
+  return state.courses.find((c) => c.id === state.activeCourseId) || null;
+}
+
+function updateCourseLabel() {
+  const c = getActiveCourse();
+  state.activeCourseName = c?.name || state.activeCourseName || DEFAULT_COURSE_NAME;
+  courseLabel.textContent = state.activeCourseName;
+}
+
+// ---------- Courses ----------
+async function loadCourses(preferredId = null) {
+  const data = await api('/courses');
+  state.courses = Array.isArray(data.courses) ? data.courses : [];
+
+  // Si no hay cursos, crear fallback visual (no debería pasar por seed)
+  if (state.courses.length === 0) {
+    state.courses = [{ id: DEFAULT_COURSE_ID, name: DEFAULT_COURSE_NAME, lessons_count: 0, concepts_count: 0, weak_count: 0, mastered_count: 0 }];
+  }
+
+  const stored = preferredId || await storageGet('activeCourseId');
+  const found = state.courses.find((c) => c.id === stored);
+  state.activeCourseId = found ? found.id : state.courses[0].id;
+  await storageSet({ activeCourseId: state.activeCourseId });
+
+  renderCourseSelect();
+  updateCourseLabel();
+}
+
+function renderCourseSelect() {
+  courseSelect.innerHTML = state.courses.map((c) => {
+    const meta = ` (${c.concepts_count ?? 0} conceptos)`;
+    return `<option value="${escapeHtml(c.id)}"${c.id === state.activeCourseId ? ' selected' : ''}>${escapeHtml(c.name)}${meta}</option>`;
+  }).join('');
+}
+
+async function handleCourseChange() {
+  const newId = courseSelect.value;
+  if (!newId || newId === state.activeCourseId) return;
+  state.activeCourseId = newId;
+  state.lastLessonId = null;
+  state.selectedNodeId = null;
+  state.lastQuestionConceptId = null;
+  state.skippedConceptIds = [];
+  await storageSet({ activeCourseId: state.activeCourseId });
+  updateCourseLabel();
+  clearQuestionAndGap();
+  setStatus(indexStatus, `Curso cambiado a "${state.activeCourseName}".`, '');
+  await refreshLessons();
+  await refreshGraph();
+}
+
+async function handleNewCourse() {
+  const name = window.prompt('Nombre del nuevo curso:');
+  if (!name || !name.trim()) return;
+  $('btnNewCourse').disabled = true;
+  try {
+    const created = await api('/courses', {
+      method: 'POST',
+      body: JSON.stringify({ name: name.trim() }),
+    });
+    await loadCourses(created.id);
+    state.lastLessonId = null;
+    state.selectedNodeId = null;
+    clearQuestionAndGap();
+    setStatus(indexStatus, `Curso creado: ${created.name}`, 'success');
+    await refreshLessons();
+    await refreshGraph();
+  } catch (e) {
+    setStatus(indexStatus, `Error al crear curso: ${e.message}`, 'error');
+  } finally {
+    $('btnNewCourse').disabled = false;
+  }
+}
+
+// ---------- Graph / lessons ----------
+async function refreshLessons() {
+  try {
+    const data = await api(`/courses/${state.activeCourseId}/lessons`);
+    state.lessons = data.lessons || [];
+    return state.lessons;
+  } catch (e) {
+    console.warn('No se pudieron cargar lecciones', e);
+    state.lessons = [];
+    return [];
+  }
+}
+
+async function refreshGraph() {
+  try {
+    const data = await api(`/courses/${state.activeCourseId}/graph`);
+    // Protección: solo pintar si la respuesta corresponde al curso activo
+    if (data.course_id && data.course_id !== state.activeCourseId) return;
+    state.graph = data;
+    renderGraph();
+    setConnection(true);
+    await refreshLessons();
+  } catch (e) {
+    setConnection(false);
+    miniGraph.innerHTML = `<div class="muted small">No se pudo cargar el grafo: ${escapeHtml(e.message)}</div>`;
+    setStatus(indexStatus, `Error conectando al backend: ${e.message}`, 'error');
+  }
+}
+
 function renderGraph() {
   const nodes = state.graph.nodes || [];
   graphMeta.textContent = `${nodes.length} concepto${nodes.length === 1 ? '' : 's'}`;
   if (nodes.length === 0) {
-    graphList.innerHTML = '<div class="muted small">Sin conceptos aún. Indexa una clase para comenzar.</div>';
+    miniGraph.innerHTML = '<div class="muted small">Sin conceptos aún. Indexa una clase para comenzar.</div>';
     return;
   }
-  graphList.innerHTML = nodes.map((n) => {
-    const dot = statusDotClass(n.status);
-    const score = Number(n.mastery_score ?? 0).toFixed(2);
-    const time = fmtTime(n.timestamp_sec);
-    return `
-      <div class="graph-item" title="${escapeHtml(n.exact_quote || '')}">
-        <span class="dot ${dot}"></span>
-        <div>
-          <div class="name">${escapeHtml(n.name)}</div>
-          <div class="meta">Clase ${n.lesson_order} · ${time} · ${escapeHtml(n.status)} · score ${score}</div>
-        </div>
-      </div>
-    `;
-  }).join('');
-}
 
-function setConnection(ok) {
-  connectionStatus.textContent = ok ? '● conectado' : '● sin conexión';
-  connectionStatus.className = ok ? 'ok small' : 'bad small';
+  window.AulaTraceGraph.render(miniGraph, state.graph, {
+    compact: true,
+    selectedId: state.selectedNodeId,
+    onSelectNode: (node, incomingEdges) => {
+      state.selectedNodeId = node.id;
+      renderGraph();
+      const prereqs = incomingEdges
+        .map((e) => (state.graph.nodes || []).find((n) => n.id === e.prerequisite_id))
+        .filter(Boolean)
+        .map((n) => n.name);
+      const prereqText = prereqs.length ? `Prereqs: ${prereqs.join(', ')}` : 'Sin prerrequisitos';
+      setStatus(indexStatus, `Nodo: ${node.name} (${node.status || 'unknown'}, ${Math.round((Number(node.mastery_score) || 0) * 100)}%) · Clase ${node.lesson_order} ${fmtTime(node.timestamp_sec)}. ${prereqText}`, '');
+    },
+  });
 }
 
 async function loadHealth() {
@@ -206,21 +310,25 @@ async function handleIndex() {
       setStatus(indexStatus, 'Abre una clase en YouTube (youtube.com/watch) para indexarla.', 'error');
       return;
     }
-    const lessonOrder = inferLessonOrder(info.url, info.title);
-    setStatus(indexStatus, `Indexando "${info.title}" (orden ${lessonOrder})...`, '');
+    // IMPORTANTE: NO inferir lesson_order desde el título (ej. "1914" rompería el orden).
+    // El backend calcula el orden real en PostgreSQL por course_id.
+    setStatus(indexStatus, `Indexando "${info.title}" en "${state.activeCourseName}"...`, '');
 
-    const data = await api(`/courses/${COURSE_ID}/ingest`, {
+    const data = await api(`/courses/${state.activeCourseId}/ingest`, {
       method: 'POST',
       body: JSON.stringify({
-        title: info.title || `Clase ${lessonOrder}`,
+        title: info.title || 'Clase sin título',
         video_url: info.url.split('&t=')[0],
-        lesson_order: lessonOrder,
+        // lesson_order omitido intencionalmente: lo calcula el backend (MAX+1 por curso)
       }),
     });
 
     state.lastLessonId = data.lesson_id;
-    lessonLabel.textContent = `lección #${lessonOrder}`;
-    setStatus(indexStatus, `Clase indexada correctamente. lesson_id=${data.lesson_id}\nconceptos creados: ${data.concepts_created} · aristas: ${data.edges_created} · modo: ${data.mode}`, 'success');
+    const realOrder = data.lesson_order ?? '?';
+    lessonLabel.textContent = `lección #${realOrder}`;
+    const warn = data.warning ? `\n⚠️ ${data.warning}` : '';
+    setStatus(indexStatus, `Clase indexada. lesson_id=${data.lesson_id}\norden real: ${realOrder} · conceptos: ${data.concepts_created} · aristas: ${data.edges_created} · modo: ${data.mode || '—'}${warn}`, data.warning ? 'error' : 'success');
+    await loadCourses(state.activeCourseId); // refresca contadores
     await refreshGraph();
   } catch (e) {
     setStatus(indexStatus, `Error al indexar: ${e.message}`, 'error');
@@ -230,57 +338,79 @@ async function handleIndex() {
   }
 }
 
-function inferLessonOrder(url, title = '') {
-  // Si la URL coincide con una lección conocida, usa su orden
-  const known = pickLessonForUrl(url);
-  if (known) return known.lesson_order;
-  // Heurística por título
-  const m = title.match(/clase\s*(\d+)/i) || title.match(/lesson\s*(\d+)/i) || title.match(/(\d+)/);
-  if (m) return Math.max(1, parseInt(m[1], 10));
-  // fallback: siguiente orden
-  const maxOrder = state.lessons.reduce((acc, l) => Math.max(acc, l.lesson_order || 0), 0);
-  return maxOrder + 1 || 1;
-}
-
 async function resolveCurrentLessonId() {
   if (state.lastLessonId) return state.lastLessonId;
-  // Intentar por URL activa
   try {
     const info = await getVideoInfoFromActiveTab();
     const match = pickLessonForUrl(info.url);
     if (match) return match.id;
   } catch (_e) { /* ignore */ }
-  // Fallback: primera lección del curso
   if (state.lessons.length > 0) return state.lessons[0].id;
   await refreshLessons();
   if (state.lessons.length > 0) return state.lessons[0].id;
   return null;
 }
 
-async function handleAsk() {
+function rememberSkippedConcept(conceptId) {
+  if (!conceptId) return;
+  state.skippedConceptIds = Array.from(new Set([...(state.skippedConceptIds || []), conceptId]));
+}
+
+async function loadNextQuestion({ excludeCurrent = false, reason = '' } = {}) {
   $('btnAsk').disabled = true;
+  const skipBtn = $('btnSkipQuestion');
+  const skipBtn2 = $('btnSkipQuestionReeval');
+  if (skipBtn) skipBtn.disabled = true;
+  if (skipBtn2) skipBtn2.disabled = true;
   setStatus(evalResult, '', '');
   try {
     await refreshLessons();
     const lessonId = await resolveCurrentLessonId();
     if (!lessonId) {
-      setStatus(evalResult, 'No encontré una lección. Primero indexa la clase actual.', 'error');
+      setStatus(evalResult, 'No encontré una lección en este curso. Primero indexa una clase.', 'error');
       return;
     }
-    const q = await api(`/lessons/${lessonId}/question`);
+
+    const exclude = new Set(state.skippedConceptIds || []);
+    if (excludeCurrent && state.currentQuestion?.concept_id) exclude.add(state.currentQuestion.concept_id);
+    if (state.lastQuestionConceptId) exclude.add(state.lastQuestionConceptId);
+    const excludeList = Array.from(exclude).filter(Boolean);
+    const qs = excludeList.length ? `?excludeConceptIds=${encodeURIComponent(excludeList.join(','))}` : '';
+    const q = await api(`/lessons/${lessonId}/question${qs}`);
+
+    // Seguridad: la pregunta debe pertenecer al flujo actual (lesson del curso activo)
+    const belongs = state.lessons.some((l) => l.id === q.lesson_id);
+    if (!belongs) {
+      setStatus(evalResult, 'La lección obtenida no pertenece al curso activo. Refresca e inténtalo de nuevo.', 'error');
+      return;
+    }
+
     state.currentQuestion = q;
     state.lastLessonId = lessonId;
+    state.lastQuestionConceptId = q.concept_id;
+    // Permite que el concepto vuelva a aparecer más adelante, pero evita repetición inmediata
+    // (lo mantenemos en skipped por esta sesión; si se recorre todo, backend igual rota por menor mastery)
     questionConcept.textContent = q.concept_name;
     questionText.textContent = q.question;
     answerInput.value = '';
     questionBox.classList.remove('hidden');
-    setStatus(evalResult, 'Responde con tus propias palabras.', '');
+    gapCard.classList.add('hidden');
+    state.currentGap = null;
+    setStatus(reevalResult, '', '');
+    setStatus(jumpStatus, '', '');
+    setStatus(evalResult, reason || 'Responde con tus propias palabras.', '');
     lessonLabel.textContent = `lección ${lessonId.slice(0, 8)}…`;
   } catch (e) {
     setStatus(evalResult, `Error al obtener pregunta: ${e.message}`, 'error');
   } finally {
     $('btnAsk').disabled = false;
+    if (skipBtn) skipBtn.disabled = false;
+    if (skipBtn2) skipBtn2.disabled = false;
   }
+}
+
+async function handleAsk() {
+  return loadNextQuestion({ excludeCurrent: false, reason: '' });
 }
 
 async function handleSubmitAnswer() {
@@ -299,6 +429,7 @@ async function handleSubmitAnswer() {
         concept_id: state.currentQuestion.concept_id,
         question: state.currentQuestion.question,
         student_answer: answer,
+        probe_type: state.currentQuestion.probe_type || null,
       }),
     });
 
@@ -307,16 +438,42 @@ async function handleSubmitAnswer() {
       gapCard.classList.add('hidden');
       state.currentGap = null;
       await refreshGraph();
-    } else {
-      setStatus(evalResult, `❌ ${data.feedback}`, 'error');
-      if (data.gap) {
-        showGap(data.gap, data.followup_question);
-      } else {
-        gapCard.classList.add('hidden');
-        state.currentGap = null;
-      }
-      await refreshGraph();
+      await loadCourses(state.activeCourseId);
+      return;
     }
+
+    // Incorrecto / necesita más evidencia
+    const extra = data.next_action === 'probe_deeper' && data.followup_question
+      ? ` Puedes seguir: responde la siguiente prueba.`
+      : '';
+    setStatus(evalResult, `❌ ${data.feedback}${extra}`, 'error');
+
+    // Si el backend pide salto a prerrequisito, mostramos brecha (pero NO bloqueamos navegación)
+    if (data.gap) {
+      showGap(data.gap, data.followup_question);
+      // Marcar como visto para no repetir inmediatamente el mismo concepto objetivo
+      rememberSkippedConcept(state.currentQuestion.concept_id);
+    } else {
+      gapCard.classList.add('hidden');
+      state.currentGap = null;
+      // probe_deeper: actualizar pregunta en sitio (misma tarjeta) si viene followup
+      if (data.next_action === 'probe_deeper' && data.followup_question) {
+        state.currentQuestion = {
+          ...state.currentQuestion,
+          question: data.followup_question,
+          probe_type: data.next_probe_type || state.currentQuestion.probe_type || null,
+        };
+        questionText.textContent = state.currentQuestion.question;
+        answerInput.value = '';
+        setStatus(evalResult, `❌ ${data.feedback} (siguiente intento)`, 'error');
+      } else {
+        // cap_reached u otro caso: permitir avanzar manualmente
+        rememberSkippedConcept(state.currentQuestion.concept_id);
+      }
+    }
+
+    await refreshGraph();
+    await loadCourses(state.activeCourseId);
   } catch (e) {
     setStatus(evalResult, `Error al evaluar: ${e.message}`, 'error');
   } finally {
@@ -347,7 +504,6 @@ async function handleJump() {
   try {
     const targetUrl = gap.video_url;
     const targetTime = Number(gap.timestamp_sec || 0);
-
     const tabs = await chrome.tabs.query({});
     const normalize = (u) => {
       try { const x = new URL(u); const v = x.searchParams.get('v'); return v ? `youtube:v=${v}` : x.origin + x.pathname; } catch { return u; }
@@ -358,14 +514,12 @@ async function handleJump() {
     if (existing) {
       await chrome.tabs.update(existing.id, { active: true });
       await chrome.windows.update(existing.windowId, { focused: true });
-      // Intentar hacer seek via content script
       try {
         await chrome.scripting.executeScript({ target: { tabId: existing.id }, files: ['content.js'] });
         const resp = await chrome.tabs.sendMessage(existing.id, { type: 'SEEK_TO', timestamp_sec: targetTime });
         if (resp && resp.ok) {
           setStatus(jumpStatus, `Listo: salté al minuto ${fmtTime(targetTime)} en la pestaña existente.`, 'success');
         } else {
-          // fallback: recargar con t=
           await chrome.tabs.update(existing.id, { url: `${targetUrl}${targetUrl.includes('?') ? '&' : '?'}t=${targetTime}s` });
           setStatus(jumpStatus, `Abrí el minuto ${fmtTime(targetTime)} en la pestaña (recarga con t=).`, 'success');
         }
@@ -407,11 +561,13 @@ async function handleReevaluate() {
     if (data.passed) {
       setStatus(reevalResult, `✅ ${data.feedback} (status: ${data.status}, score: ${data.mastery_score})`, 'success');
       await refreshGraph();
-      // Resaltar visualmente: el grafo ya se recarga y mostrará el nodo en verde
+      await loadCourses(state.activeCourseId);
       pulseNodeInGraph(state.currentGap.concept_id);
     } else {
-      setStatus(reevalResult, `❌ ${data.feedback} (status: ${data.status}, score: ${data.mastery_score})`, 'error');
+      // NO bloquear: permitir reintentar o continuar
+      setStatus(reevalResult, `❌ ${data.feedback} (status: ${data.status}, score: ${data.mastery_score}). Puedes reintentar o continuar con otro concepto.`, 'error');
       await refreshGraph();
+      await loadCourses(state.activeCourseId);
     }
   } catch (e) {
     setStatus(reevalResult, `Error al reevaluar: ${e.message}`, 'error');
@@ -420,28 +576,68 @@ async function handleReevaluate() {
   }
 }
 
+async function handleContinueAfterGap() {
+  if (state.currentGap?.concept_id) rememberSkippedConcept(state.currentGap.concept_id);
+  if (state.currentQuestion?.concept_id) rememberSkippedConcept(state.currentQuestion.concept_id);
+  gapCard.classList.add('hidden');
+  state.currentGap = null;
+  setStatus(jumpStatus, '', '');
+  setStatus(reevalResult, '', '');
+  await loadNextQuestion({ excludeCurrent: true, reason: 'Brecha guardada en rojo. Continuemos con otro concepto.' });
+}
+
+async function handleContinueAfterReeval() {
+  if (state.currentGap?.concept_id) rememberSkippedConcept(state.currentGap.concept_id);
+  if (state.currentQuestion?.concept_id) rememberSkippedConcept(state.currentQuestion.concept_id);
+  gapCard.classList.add('hidden');
+  state.currentGap = null;
+  await loadNextQuestion({ excludeCurrent: true, reason: 'Seguimos con otro concepto (puedes repasar este después).' });
+}
+
+function handleRetryReeval() {
+  reevalInput.focus();
+  setStatus(reevalResult, 'Puedes reintentar la respuesta del prerrequisito.', '');
+}
+
+async function handleSkipQuestion() {
+  if (state.currentQuestion?.concept_id) rememberSkippedConcept(state.currentQuestion.concept_id);
+  await loadNextQuestion({ excludeCurrent: true, reason: 'Pregunta omitida. Cargando otra...' });
+}
+
 function pulseNodeInGraph(conceptId) {
-  // Re-render ya hecho; hacemos un pequeño highlight buscando por nombre en el DOM
-  const items = graphList.querySelectorAll('.graph-item');
-  items.forEach((item) => {
-    if (item.textContent && state.currentGap && item.textContent.includes(state.currentGap.concept_name)) {
-      item.style.outline = '1px solid #3ddc97';
-      item.style.background = '#16241d';
-      setTimeout(() => { item.style.outline = ''; item.style.background = ''; }, 1800);
-    }
-  });
+  if (conceptId) state.selectedNodeId = conceptId;
+  renderGraph();
 }
 
 // ---------- Wire up ----------
 $('btnIndex').addEventListener('click', handleIndex);
-$('btnRefresh').addEventListener('click', async () => { await loadHealth(); await refreshGraph(); });
+$('btnRefresh').addEventListener('click', async () => { await loadHealth(); await loadCourses(state.activeCourseId); await refreshGraph(); });
+$('btnOpenMap').addEventListener('click', () => {
+  chrome.tabs.create({ url: chrome.runtime.getURL(`graph.html?courseId=${encodeURIComponent(state.activeCourseId)}`) });
+});
+$('btnNewCourse').addEventListener('click', handleNewCourse);
+courseSelect.addEventListener('change', handleCourseChange);
 $('btnAsk').addEventListener('click', handleAsk);
 $('btnSubmitAnswer').addEventListener('click', handleSubmitAnswer);
 $('btnJump').addEventListener('click', handleJump);
 $('btnReeval').addEventListener('click', handleReevaluate);
+$('btnSkipQuestion').addEventListener('click', handleSkipQuestion);
+$('btnSkipQuestionReeval').addEventListener('click', handleSkipQuestion);
+$('btnContinueAfterGap').addEventListener('click', handleContinueAfterGap);
+$('btnContinueAfterReeval').addEventListener('click', handleContinueAfterReeval);
+$('btnRetryReeval').addEventListener('click', handleRetryReeval);
 
 // Init
 (async function init() {
   await loadHealth();
+  try {
+    await loadCourses();
+  } catch (e) {
+    // fallback local si backend no responde aún
+    state.courses = [{ id: DEFAULT_COURSE_ID, name: DEFAULT_COURSE_NAME }];
+    state.activeCourseId = DEFAULT_COURSE_ID;
+    renderCourseSelect();
+    updateCourseLabel();
+  }
   await refreshGraph();
 })();

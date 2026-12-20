@@ -13,6 +13,7 @@ async function seed() {
   try {
     await client.query('BEGIN');
 
+    // Curso 1 (demo principal)
     await client.query(
       `INSERT INTO courses (id, name) VALUES ($1, $2)
        ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name`,
@@ -79,10 +80,44 @@ async function seed() {
       );
     }
 
+    // Curso 2 (demo vacío) para probar separación multi-curso en UI
+    const course2 = {
+      id: '55555555-5555-5555-5555-555555555555',
+      name: 'Física I - Demo',
+    };
+    await client.query(
+      `INSERT INTO courses (id, name) VALUES ($1, $2)
+       ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name`,
+      [course2.id, course2.name]
+    );
+
+    // Opcional: 1 clase vacía de ejemplo (sin conceptos) para que se vea en el selector/listado
+    const lesson2 = {
+      id: '66666666-6666-6666-6666-666666666661',
+      course_id: course2.id,
+      title: 'Clase 1 - Cinemática (demo)',
+      video_url: 'https://www.youtube.com/watch?v=ZM8ECpBuQYE',
+      lesson_order: 1,
+      platform: 'youtube',
+    };
+    await client.query(
+      `INSERT INTO lessons (id, course_id, title, video_url, lesson_order, platform)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (id) DO UPDATE SET
+         course_id = EXCLUDED.course_id,
+         title = EXCLUDED.title,
+         video_url = EXCLUDED.video_url,
+         lesson_order = EXCLUDED.lesson_order,
+         platform = EXCLUDED.platform`,
+      [lesson2.id, lesson2.course_id, lesson2.title, lesson2.video_url, lesson2.lesson_order, lesson2.platform]
+    );
+
     await client.query('COMMIT');
     console.log('Seed completado (idempotente).');
-    console.log(`Curso: ${data.course.name} (${data.course.id})`);
-    console.log(`Lecciones: ${data.lessons.length}, Conceptos: ${data.concepts.length}, Aristas: ${data.edges.length}`);
+    console.log(`Curso 1: ${data.course.name} (${data.course.id})`);
+    console.log(`  Lecciones: ${data.lessons.length}, Conceptos: ${data.concepts.length}, Aristas: ${data.edges.length}`);
+    console.log(`Curso 2: ${course2.name} (${course2.id})`);
+    console.log(`  Lecciones: 1, Conceptos: 0, Aristas: 0 (curso demo para separación)`);
   } catch (err) {
     await client.query('ROLLBACK');
     console.error('Error en seed:', err);
