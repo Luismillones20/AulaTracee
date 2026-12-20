@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AulaTrace</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div>
+        <div class="eyebrow">AulaTrace · MVP</div>
+        <h1>Diagnóstico entre clases</h1>
+        <p class="subtitle">Detecta brechas de prerrequisitos y salta al minuto exacto.</p>
+      </div>
+      <div class="mode-pill" id="modePill">modo: —</div>
+    </header>
+
+    <section class="card">
+      <div class="card-title-row">
+        <h2>Curso</h2>
+        <span class="muted small" id="courseLabel"></span>
+      </div>
+      <div class="row">
+        <button id="btnIndex" class="btn primary">Indexar clase actual</button>
+        <button id="btnRefresh" class="btn ghost" title="Recargar grafo">↻</button>
+      </div>
+      <div id="indexStatus" class="status muted">Listo para indexar la pestaña actual de YouTube.</div>
+    </section>
+
+    <section class="card">
+      <div class="card-title-row">
+        <h2>Estado del curso</h2>
+        <span class="muted small" id="graphMeta">0 conceptos</span>
+      </div>
+      <div id="graphList" class="graph-list">
+        <div class="muted small">Cargando grafo...</div>
+      </div>
+      <div class="legend">
+        <span class="dot dot-red"></span><span class="small muted">weak</span>
+        <span class="dot dot-gray"></span><span class="small muted">unknown</span>
+        <span class="dot dot-green"></span><span class="small muted">mastered</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title-row">
+        <h2>Evaluarme</h2>
+        <span class="muted small" id="lessonLabel">lección actual</span>
+      </div>
+      <p class="muted small" id="evalHint">Genera una pregunta sobre el concepto principal de la lección actual.</p>
+      <button id="btnAsk" class="btn secondary">Evaluarme</button>
+
+      <div id="questionBox" class="question-box hidden">
+        <div class="question-meta">
+          <span class="badge" id="questionConcept">Concepto</span>
+        </div>
+        <p class="question-text" id="questionText"></p>
+        <textarea id="answerInput" rows="4" placeholder="Escribe tu respuesta aquí..."></textarea>
+        <div class="row">
+          <button id="btnSubmitAnswer" class="btn primary">Enviar respuesta</button>
+        </div>
+        <div id="evalResult" class="status"></div>
+      </div>
+    </section>
+
+    <section class="card hidden" id="gapCard">
+      <div class="card-title-row">
+        <h2>Brecha detectada</h2>
+        <span class="badge badge-red">prerrequisito débil</span>
+      </div>
+      <p class="gap-concept" id="gapConceptName"></p>
+      <div class="gap-detail">
+        <div class="label">Cita textual</div>
+        <p id="gapQuote" class="quote"></p>
+      </div>
+      <div class="gap-detail">
+        <div class="label">Visual (OCR)</div>
+        <p id="gapOcr" class="ocr"></p>
+      </div>
+      <div class="gap-detail">
+        <div class="label">Dónde repasarlo</div>
+        <p id="gapWhere" class="muted small"></p>
+      </div>
+      <button id="btnJump" class="btn warning">Ir al minuto <span id="gapTime">00:00</span> de la Clase <span id="gapLessonOrder">-</span></button>
+      <div id="jumpStatus" class="status muted"></div>
+
+      <div class="reeval" id="reevalBox">
+        <div class="label">Re-evaluación del prerrequisito</div>
+        <p class="muted small" id="followupQuestion">Responde una pregunta corta sobre el prerrequisito.</p>
+        <textarea id="reevalInput" rows="3" placeholder="Tu respuesta corta..."></textarea>
+        <div class="row">
+          <button id="btnReeval" class="btn secondary">Re-evaluar prerrequisito</button>
+        </div>
+        <div id="reevalResult" class="status"></div>
+      </div>
+    </section>
+
+    <footer class="footer muted small">
+      <span>Backend: <code id="apiBaseLabel"></code></span>
+      <span id="connectionStatus">●</span>
+    </footer>
+  </div>
+  <script src="sidepanel.js"></script>
+</body>
+</html>
