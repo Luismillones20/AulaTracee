@@ -15,6 +15,13 @@ const state = {
   selectedNodeId: null,
   lastQuestionConceptId: null,
   skippedConceptIds: [],
+  pendingSnapshotDataUrl: null,
+  pendingSnapshotMeta: null,
+  audioRecording: false,
+  audioRecordStartMs: 0,
+  audioTimerId: null,
+  audioStartOffsetSec: 0,
+  audioTabContext: null,
 };
 
 // ---------- DOM ----------
@@ -23,6 +30,7 @@ const modePill = $('modePill');
 const courseLabel = $('courseLabel');
 const courseSelect = $('course-select');
 const indexStatus = $('indexStatus');
+const captureStatus = $('captureStatus');
 const miniGraph = $('miniGraph');
 const graphMeta = $('graphMeta');
 const lessonLabel = $('lessonLabel');
@@ -95,25 +103,91 @@ async function getActiveTab() {
   return tab;
 }
 
-async function getVideoInfoFromActiveTab() {
-  const tab = await getActiveTab();
-  if (!tab || !tab.id) throw new Error('No se encontró la pestaña activa.');
-  if (!tab.url || !tab.url.includes('youtube.com/watch')) {
-    return { url: tab.url || '', title: tab.title || '', isYouTube: false, tabId: tab.id };
-  }
+async function ensureContentScript(tabId) {
   try {
-    const response = await chrome.tabs.sendMessage(tab.id, { type: 'GET_VIDEO_INFO' });
-    if (response && response.ok) return { ...response, isYouTube: true, tabId: tab.id };
-  } catch (_e) {
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content.js'] });
+  } catch (_) {
+    // Puede fallar en páginas restringidas (chrome://); se maneja luego.
+  }
+}
+
+async function sendToTab(tabId, message) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, message);
+  } catch (e) {
+    await ensureContentScript(tabId);
     try {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
-      const response2 = await chrome.tabs.sendMessage(tab.id, { type: 'GET_VIDEO_INFO' });
-      if (response2 && response2.ok) return { ...response2, isYouTube: true, tabId: tab.id };
-    } catch (e2) {
-      return { url: tab.url, title: (tab.title || '').replace(' - YouTube', ''), isYouTube: true, tabId: tab.id };
+      return await chrome.tabs.sendMessage(tabId, message);
+    } catch (_) {
+      // Fallback: ejecutar extracción/seek directamente en la página (top frame)
+      if (message?.type === 'EXTRACT_PAGE_VIDEO') {
+        const exec = await chrome.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          func: async () => {
+            if (typeof window.__aulaTraceExtractPageVideo === 'function') return await window.__aulaTraceExtractPageVideo();
+            return { ok: false, reason: 'no_content_script' };
+          },
+        });
+        const results = (exec || []).map((r) => r.result).filter(Boolean);
+        const ok = results.find((r) => r.ok && Array.isArray(r.transcript) && r.transcript.length > 0)
+          || results.find((r) => r.ok)
+          || results.find((r) => r.reason && r.reason !== 'no_content_script');
+        return ok || { ok: false, reason: 'no_subtitles_found', detail: 'No se pudo ejecutar extracción en la pestaña.' };
+      }
+      if (message?.type === 'SEEK_TO' || message?.type === 'SEEK_TO_TIMESTAMP') {
+        const exec = await chrome.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          func: async (ts) => {
+            if (typeof window.__aulaTraceSeekTo === 'function') return await window.__aulaTraceSeekTo(ts);
+            const v = document.querySelector('video');
+            if (!v) return { ok: false, error: 'no video' };
+            v.currentTime = Number(ts); try { await v.play(); } catch {}
+            return { ok: true, currentTime: v.currentTime };
+          },
+          args: [message.timestamp_sec],
+        });
+        const results = (exec || []).map((r) => r.result).filter(Boolean);
+        return results.find((r) => r && r.ok) || results[0] || { ok: false, error: 'No se pudo hacer seek.' };
+      }
+      throw e;
     }
   }
-  return { url: tab.url, title: (tab.title || '').replace(' - YouTube', ''), isYouTube: true, tabId: tab.id };
+}
+
+async function getPageVideoInfoFromActiveTab() {
+  const tab = await getActiveTab();
+  if (!tab || !tab.id) throw new Error('No se encontró la pestaña activa.');
+  const fallback = {
+    url: tab.url || '',
+    title: (tab.title || '').replace(/\s*-\s*YouTube\s*$/i, '').trim(),
+    platform: (tab.url || '').includes('youtube.com/watch') ? 'youtube' : 'web_video',
+    tabId: tab.id,
+  };
+  try {
+    const response = await sendToTab(tab.id, { type: 'EXTRACT_PAGE_VIDEO' });
+    if (response && typeof response === 'object') {
+      return { ...fallback, ...response, tabId: tab.id };
+    }
+  } catch (_) {
+    // fallback mínimo
+  }
+  return fallback;
+}
+
+// Compat: nombre usado por código existente
+async function getVideoInfoFromActiveTab() {
+  const info = await getPageVideoInfoFromActiveTab();
+  return { ...info, isYouTube: info.platform === 'youtube' || !!(info.url || '').includes('youtube.com/watch') };
+}
+
+async function captureVisibleTabSnapshot() {
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: 'CAPTURE_VISIBLE_TAB' });
+    if (resp && resp.ok && resp.dataUrl) return { ok: true, dataUrl: resp.dataUrl };
+    return { ok: false, error: resp?.error || 'No se pudo capturar la pestaña.' };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
 }
 
 function pickLessonForUrl(url) {
@@ -236,6 +310,88 @@ async function handleNewCourse() {
   }
 }
 
+async function handleEditCourse() {
+  const course = getActiveCourse();
+  if (!course) return;
+  const input = window.prompt('Nuevo nombre del curso:', course.name || '');
+  if (input === null) return;
+  const name = String(input).trim();
+  if (!name) {
+    setStatus(indexStatus, 'El nombre del curso no puede estar vacío.', 'error');
+    return;
+  }
+  $('btnEditCourse').disabled = true;
+  try {
+    const updated = await api(`/courses/${course.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    });
+    await loadCourses(course.id); // mantiene el curso activo aunque cambie su nombre
+    updateCourseLabel();
+    setStatus(indexStatus, `Curso renombrado a "${updated.name}".`, 'success');
+    await refreshGraph();
+  } catch (e) {
+    setStatus(indexStatus, `Error al renombrar curso: ${e.message}`, 'error');
+  } finally {
+    $('btnEditCourse').disabled = false;
+  }
+}
+
+async function handleRebuildEdges() {
+  const course = getActiveCourse();
+  if (!course) return;
+  const btn = $('btnRebuildEdges');
+  btn.disabled = true;
+  setStatus(indexStatus, `Recalculando relaciones de "${course.name}"...`, '');
+  try {
+    const result = await api(`/courses/${course.id}/edges/rebuild`, { method: 'POST' });
+    await refreshGraph();
+    setStatus(
+      indexStatus,
+      `Relaciones recalculadas: ${result.edges_created ?? 0} conexiones ` +
+      `(${result.candidates ?? 0} candidatos · modo ${result.mode || '—'}).`,
+      'success'
+    );
+  } catch (e) {
+    setStatus(indexStatus, `Error al recalcular relaciones: ${e.message}`, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handleDeleteCourse() {
+  const course = getActiveCourse();
+  if (!course) return;
+  const ok = window.confirm(`¿Eliminar el curso "${course.name}" y todo su contenido (lecciones, conceptos, grafo)? Esta acción no se puede deshacer.`);
+  if (!ok) return;
+  $('btnDeleteCourse').disabled = true;
+  try {
+    await api(`/courses/${course.id}`, { method: 'DELETE' });
+    // limpiar estado local
+    state.lastLessonId = null;
+    state.selectedNodeId = null;
+    state.lastQuestionConceptId = null;
+    state.skippedConceptIds = [];
+    clearQuestionAndGap();
+
+    // recargar lista y seleccionar otro curso
+    await loadCourses();
+    if (!state.courses.find(c => c.id === state.activeCourseId)) {
+      state.activeCourseId = state.courses[0]?.id || DEFAULT_COURSE_ID;
+      await storageSet({ activeCourseId: state.activeCourseId });
+      renderCourseSelect();
+    }
+    updateCourseLabel();
+    await refreshLessons();
+    await refreshGraph();
+    setStatus(indexStatus, `Curso eliminado: ${course.name}`, 'success');
+  } catch (e) {
+    setStatus(indexStatus, `Error al eliminar curso: ${e.message}`, 'error');
+  } finally {
+    $('btnDeleteCourse').disabled = false;
+  }
+}
+
 // ---------- Graph / lessons ----------
 async function refreshLessons() {
   try {
@@ -267,7 +423,8 @@ async function refreshGraph() {
 
 function renderGraph() {
   const nodes = state.graph.nodes || [];
-  graphMeta.textContent = `${nodes.length} concepto${nodes.length === 1 ? '' : 's'}`;
+  const edgeCount = (state.graph.edges || []).length;
+  graphMeta.textContent = `${nodes.length} concepto${nodes.length === 1 ? '' : 's'} · ${edgeCount} conexione${edgeCount === 1 ? '' : 's'}`;
   if (nodes.length === 0) {
     miniGraph.innerHTML = '<div class="muted small">Sin conceptos aún. Indexa una clase para comenzar.</div>';
     return;
@@ -300,36 +457,193 @@ async function loadHealth() {
   }
 }
 
+async function ingestTranscriptPayload({ title, videoUrl, transcript, platform, sourceLabel = 'subtítulos', snapshotDataUrl = null }) {
+  const safeTranscript = Array.isArray(transcript) ? transcript : [];
+  if (!safeTranscript.length) throw new Error('No se detectaron bloques de subtítulos.');
+  setStatus($('importStatus'), `Enviando ${safeTranscript.length} bloques (${sourceLabel})...`, '');
+  const data = await ingestPayloadToActiveCourse({
+    title: title || 'Clase importada',
+    video_url: (videoUrl || `local://subtitle/${Date.now()}`).split('&t=')[0],
+    platform: platform || 'vtt_srt',
+    transcript: safeTranscript,
+    ...(snapshotDataUrl ? { snapshot_data_url: snapshotDataUrl } : {}),
+  }, sourceLabel);
+  setStatus($('importStatus'), `Importado (${sourceLabel}) · conceptos: ${data.concepts_created} · aristas: ${data.edges_created ?? 0} · chunks: ${data.chunks_count ?? safeTranscript.length} · modo: ${data.mode || '—'}`, 'success');
+  return data;
+}
+
+async function handleDetectTracks() {
+  const btn = $('btnDetectTracks');
+  btn.disabled = true;
+  setStatus($('importStatus'), 'Buscando subtítulos en la pestaña activa...', '');
+  try {
+    const tab = await getActiveTab();
+    if (!tab?.id) throw new Error('No se encontró pestaña activa.');
+
+    let resp = null;
+    try {
+      resp = await chrome.tabs.sendMessage(tab.id, { type: 'EXTRACT_HTML5_TRACK' });
+    } catch (_e) {
+      // Inyectar content.js si no está cargado (páginas no-YouTube o sin content script)
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+      resp = await chrome.tabs.sendMessage(tab.id, { type: 'EXTRACT_HTML5_TRACK' });
+    }
+
+    if (!resp || !resp.ok) {
+      throw new Error(resp?.reason || 'No se pudieron detectar subtítulos en esta pestaña.');
+    }
+
+    const transcript = Array.isArray(resp.transcript) ? resp.transcript : [];
+    setStatus($('importStatus'), `Detectados ${transcript.length} bloques (${resp.source || 'html5'}). Indexando...`, '');
+    await ingestTranscriptPayload({
+      title: resp.title || tab.title || 'Clase HTML5',
+      videoUrl: resp.url || tab.url || '',
+      transcript,
+      platform: resp.platform || 'html5',
+      sourceLabel: `HTML5/${resp.source || 'track'}`,
+    });
+  } catch (e) {
+    setStatus($('importStatus'), `Error: ${e.message}`, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handleSubtitleFileChange(event) {
+  const input = event.target;
+  const file = input.files && input.files[0];
+  if (!file) return;
+  const btn = $('btnDetectTracks');
+  btn.disabled = true;
+  setStatus($('importStatus'), `Leyendo archivo ${file.name}...`, '');
+  try {
+    const text = await file.text();
+    const parser = window.AulaTraceTranscript;
+    if (!parser?.parseSubtitleFile) throw new Error('Parser de subtítulos no disponible.');
+    const transcript = parser.parseSubtitleFile(text);
+    if (!transcript.length) {
+      throw new Error('No se detectaron bloques válidos en el archivo .vtt/.srt.');
+    }
+
+    // URL válida: usar pestaña activa si existe; si no, local://<nombre-archivo>
+    let videoUrl = `local://${encodeURIComponent(file.name)}`;
+    let pageTitle = '';
+    try {
+      const tab = await getActiveTab();
+      if (tab?.url) videoUrl = tab.url.split('#')[0];
+      pageTitle = (tab?.title || '').replace(' - YouTube', '').trim();
+    } catch (_) {}
+
+    const title = ($('manualTitle').value || '').trim() || pageTitle || file.name.replace(/\.(vtt|srt)$/i, '');
+    setStatus($('importStatus'), `Detectados ${transcript.length} bloques en ${file.name}. Indexando...`, '');
+
+    await ingestTranscriptPayload({
+      title,
+      videoUrl,
+      transcript,
+      platform: 'vtt_srt',
+      sourceLabel: file.name,
+    });
+  } catch (e) {
+    setStatus($('importStatus'), `Error al importar archivo: ${e.message}`, 'error');
+  } finally {
+    btn.disabled = false;
+    // permitir re-seleccionar el mismo archivo
+    input.value = '';
+  }
+}
+
+async function ingestPayloadToActiveCourse(payload, sourceLabel = 'pestaña') {
+  const data = await api(`/courses/${state.activeCourseId}/ingest`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+  state.lastLessonId = data.lesson_id;
+  state.lastQuestionConceptId = null;
+  state.skippedConceptIds = [];
+  const realOrder = data.lesson_order ?? '—';
+  await refreshLessons();
+  await refreshGraph();
+  lessonLabel.textContent = `lección ${realOrder}`;
+  clearQuestionAndGap({ keepLessonLabel: true });
+
+  const warn = data.warning ? `\n⚠️ ${data.warning}` : '';
+  const anchorNote = ` · re-ancladas: ${data.anchor_reanchored ?? 0}` +
+    (data.anchor_dropped ? ` · descartadas: ${data.anchor_dropped}` : '') +
+    (data.anchor_warnings?.length ? ` · sin desarrollo: ${data.anchor_warnings.length}` : '');
+  const msg = `Indexado (${sourceLabel}). lesson_id=${data.lesson_id}\norden real: ${realOrder} · conceptos: ${data.concepts_created} · aristas: ${data.edges_created ?? 0}${anchorNote} · chunks: ${data.chunks_count ?? '—'} · modo: ${data.mode || '—'}${warn}`;
+  setStatus(indexStatus, msg, data.warning ? 'error' : 'success');
+  await loadCourses(state.activeCourseId); // refresca contadores
+  $('btnAsk').disabled = false;
+  return data;
+}
+
 // ---------- Actions ----------
 async function handleIndex() {
   $('btnIndex').disabled = true;
-  setStatus(indexStatus, 'Leyendo pestaña actual...', '');
+  setStatus(indexStatus, 'Detectando video/subtítulos en la pestaña activa...', '');
   try {
-    const info = await getVideoInfoFromActiveTab();
-    if (!info.isYouTube) {
-      setStatus(indexStatus, 'Abre una clase en YouTube (youtube.com/watch) para indexarla.', 'error');
+    const info = await getPageVideoInfoFromActiveTab();
+    if (!info.url || /^chrome:|^chrome-extension:|^edge:|^about:/.test(info.url)) {
+      setStatus(indexStatus, 'Abre una pestaña con una clase en video (YouTube, Drive, Zoom, Canvas, Vimeo, etc.) para indexar.', 'error');
       return;
     }
-    // IMPORTANTE: NO inferir lesson_order desde el título (ej. "1914" rompería el orden).
-    // El backend calcula el orden real en PostgreSQL por course_id.
-    setStatus(indexStatus, `Indexando "${info.title}" en "${state.activeCourseName}"...`, '');
 
-    const data = await api(`/courses/${state.activeCourseId}/ingest`, {
-      method: 'POST',
-      body: JSON.stringify({
-        title: info.title || 'Clase sin título',
+    // Captura opcional (no bloquea). Si el usuario ya capturó manualmente, la reutilizamos.
+    let snapshotDataUrl = state.pendingSnapshotDataUrl || null;
+    if (!snapshotDataUrl) {
+      const snap = await captureVisibleTabSnapshot();
+      if (snap.ok) snapshotDataUrl = snap.dataUrl;
+    }
+
+    const title = info.title || 'Clase web';
+    const platform = info.platform || 'web_video';
+
+    // YouTube: flujo existente (backend extrae transcript) salvo que ya tengamos transcript.
+    if (platform === 'youtube' && (!Array.isArray(info.transcript) || info.transcript.length === 0)) {
+      if (!String(info.url).includes('youtube.com/watch') && !String(info.url).includes('youtu.be/')) {
+        setStatus(indexStatus, 'Abre un video de YouTube (youtube.com/watch) para indexar por URL.', 'error');
+        return;
+      }
+      setStatus(indexStatus, `Indexando YouTube: ${title}...`, '');
+      await ingestPayloadToActiveCourse({
+        title,
         video_url: info.url.split('&t=')[0],
-        // lesson_order omitido intencionalmente: lo calcula el backend (MAX+1 por curso)
-      }),
-    });
+        platform: 'youtube',
+        ...(snapshotDataUrl ? { snapshot_data_url: snapshotDataUrl } : {}),
+      }, 'YouTube');
+      if (snapshotDataUrl && state.pendingSnapshotDataUrl === snapshotDataUrl) {
+        state.pendingSnapshotDataUrl = null;
+        state.pendingSnapshotMeta = null;
+        setStatus(captureStatus, 'Captura usada en la indexación.', '');
+      }
+      return;
+    }
 
-    state.lastLessonId = data.lesson_id;
-    const realOrder = data.lesson_order ?? '?';
-    lessonLabel.textContent = `lección #${realOrder}`;
-    const warn = data.warning ? `\n⚠️ ${data.warning}` : '';
-    setStatus(indexStatus, `Clase indexada. lesson_id=${data.lesson_id}\norden real: ${realOrder} · conceptos: ${data.concepts_created} · aristas: ${data.edges_created} · modo: ${data.mode || '—'}${warn}`, data.warning ? 'error' : 'success');
-    await loadCourses(state.activeCourseId); // refresca contadores
-    await refreshGraph();
+    // Plataformas web: requiere transcript detectado
+    if (Array.isArray(info.transcript) && info.transcript.length > 0) {
+      setStatus(indexStatus, `Indexando ${platform}: ${title} (${info.transcript.length} cues)...`, '');
+      await ingestPayloadToActiveCourse({
+        title,
+        video_url: info.url,
+        platform,
+        transcript: info.transcript,
+        ...(snapshotDataUrl ? { snapshot_data_url: snapshotDataUrl } : {}),
+      }, platform);
+      if (snapshotDataUrl && state.pendingSnapshotDataUrl === snapshotDataUrl) {
+        state.pendingSnapshotDataUrl = null;
+        state.pendingSnapshotMeta = null;
+        setStatus(captureStatus, 'Captura usada en la indexación.', '');
+      }
+      return;
+    }
+
+    // Sin subtítulos
+    const reason = info.reason === 'no_subtitles_found'
+      ? 'No detecté subtítulos/transcripción en esta página. Activa CC/subtítulos en el reproductor o sube un archivo .vtt/.srt (mismo video).'
+      : (info.error || info.detail || 'No se pudo extraer transcripción de esta pestaña. Activa CC o sube un .vtt/.srt.');
+    setStatus(indexStatus, reason, 'error');
   } catch (e) {
     setStatus(indexStatus, `Error al indexar: ${e.message}`, 'error');
     setConnection(false);
@@ -349,6 +663,37 @@ async function resolveCurrentLessonId() {
   await refreshLessons();
   if (state.lessons.length > 0) return state.lessons[0].id;
   return null;
+}
+
+async function ingestTranscriptPayload({ title, videoUrl, transcript, platform, sourceLabel = 'subtítulos', snapshotDataUrl = null }) {
+  const safeTranscript = Array.isArray(transcript) ? transcript : [];
+  if (!safeTranscript.length) throw new Error('La transcripción está vacía.');
+  const payload = {
+    title: title || 'Clase importada',
+    video_url: videoUrl || `local://subtitle/${Date.now()}`,
+    platform: platform || 'vtt_srt',
+    transcript: safeTranscript,
+  };
+  if (snapshotDataUrl) payload.snapshot_data_url = snapshotDataUrl;
+  return await ingestPayloadToActiveCourse(payload, sourceLabel);
+}
+
+async function handleCapturePizarra() {
+  const btn = $('btnCapture');
+  btn.disabled = true;
+  setStatus(captureStatus, 'Capturando pestaña visible...', '');
+  try {
+    const snap = await captureVisibleTabSnapshot();
+    if (!snap.ok) {
+      setStatus(captureStatus, `No se pudo capturar: ${snap.error}`, 'error');
+      return;
+    }
+    state.pendingSnapshotDataUrl = snap.dataUrl;
+    state.pendingSnapshotMeta = { capturedAt: Date.now() };
+    setStatus(captureStatus, 'Pizarra/diapositiva capturada. Se adjuntará en la próxima indexación.', 'success');
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function rememberSkippedConcept(conceptId) {
@@ -609,13 +954,179 @@ function pulseNodeInGraph(conceptId) {
   renderGraph();
 }
 
+// ---------- Audio capture (tabCapture + Whisper) ----------
+function base64ToBlob(base64, mimeType = 'audio/webm') {
+  const binary = atob(String(base64 || ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Blob([bytes], { type: mimeType });
+}
+
+async function getTabAudioContext() {
+  const tab = await getActiveTab();
+  if (!tab?.id || !tab.url || /^chrome:|^chrome-extension:|^edge:|^about:/.test(tab.url)) {
+    throw new Error('Abre una pestaña con la clase (Zoom, Teams, Canvas, video web) antes de grabar audio.');
+  }
+
+  let startOffsetSec = 0;
+  try {
+    const reply = await sendToTab(tab.id, { type: 'GET_VIDEO_INFO' });
+    const currentTime = Number(reply?.currentTime);
+    if (Number.isFinite(currentTime) && currentTime > 0) startOffsetSec = Math.floor(currentTime);
+  } catch (_) {
+    // Sin <video> o sin content script: offset 0
+  }
+
+  return {
+    tabId: tab.id,
+    url: tab.url,
+    title: (tab.title || '').replace(/\s*-\s*YouTube\s*$/i, '').trim(),
+    startOffsetSec,
+  };
+}
+
+function updateAudioButton() {
+  const btn = $('btnRecordAudio');
+  if (!btn) return;
+  btn.textContent = state.audioRecording ? 'Detener e indexar audio' : 'Transcribir audio de esta pestaña';
+  $('recordTimer').textContent = fmtTime(state.audioRecording ? (Date.now() - state.audioRecordStartMs) / 1000 : 0);
+}
+
+async function stopAudioTimer() {
+  if (state.audioTimerId) {
+    clearInterval(state.audioTimerId);
+    state.audioTimerId = null;
+  }
+}
+
+async function handleRecordAudio() {
+  if (!state.audioRecording) {
+    const btn = $('btnRecordAudio');
+    btn.disabled = true;
+    setStatus($('importStatus'), 'Preparando captura de audio de esta pestaña...', '');
+    try {
+      const ctx = await getTabAudioContext();
+      const res = await chrome.runtime.sendMessage({
+        type: 'START_TAB_AUDIO_CAPTURE',
+        tabId: ctx.tabId,
+        url: ctx.url,
+        title: ctx.title,
+        startOffsetSec: ctx.startOffsetSec,
+      });
+      if (!res?.ok) throw new Error(res?.error || 'No se pudo iniciar la captura de audio.');
+      const session = res.session || ctx;
+
+      state.audioRecording = true;
+      state.audioRecordStartMs = session.startedAt || Date.now();
+      state.audioStartOffsetSec = Number(session.startOffsetSec ?? ctx.startOffsetSec) || 0;
+      state.audioTabContext = {
+        tabId: session.tabId ?? ctx.tabId,
+        url: session.url ?? ctx.url,
+        title: session.title ?? ctx.title,
+        startOffsetSec: state.audioStartOffsetSec,
+      };
+      updateAudioButton();
+      state.audioTimerId = setInterval(updateAudioButton, 1000);
+      const offsetNote = ctx.startOffsetSec > 0
+        ? ` (offset inicial ${fmtTime(ctx.startOffsetSec)})`
+        : '';
+      setStatus($('importStatus'), `Grabando audio de esta pestaña${offsetNote}. La clase seguirá sonando.`, 'success');
+    } catch (e) {
+      state.audioRecording = false;
+      updateAudioButton();
+      setStatus($('importStatus'), `Error al iniciar grabación: ${e.message}`, 'error');
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+
+  const btn = $('btnRecordAudio');
+  btn.disabled = true;
+  setStatus($('importStatus'), 'Deteniendo grabación y transcribiendo con Whisper...', '');
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'STOP_TAB_AUDIO_CAPTURE' });
+    await stopAudioTimer();
+    state.audioRecording = false;
+    updateAudioButton();
+
+    if (!res?.ok || !res.base64) {
+      throw new Error(res?.error || 'No se obtuvo audio de la grabación.');
+    }
+
+    const blob = base64ToBlob(res.base64, res.mimeType || 'audio/webm');
+    if (blob.size === 0) throw new Error('El audio grabado está vacío.');
+
+    const ctx = res.session || state.audioTabContext || await getTabAudioContext().catch(() => ({
+      url: '', title: '', startOffsetSec: state.audioStartOffsetSec || 0,
+    }));
+    const offsetSec = Number(ctx.startOffsetSec ?? state.audioStartOffsetSec) || 0;
+    const title = ($('manualTitle').value || '').trim() || ctx.title || 'Clase (audio)';
+    const videoUrl = ctx.url || `local://audio/${Date.now()}`;
+    const platform = (videoUrl.includes('youtube.com/watch') || videoUrl.includes('youtu.be/'))
+      ? 'youtube'
+      : 'tab_audio';
+
+    const form = new FormData();
+    const ext = String(res.mimeType || '').includes('ogg') ? 'ogg' : 'webm';
+    form.append('audio', blob, `aulatrace-${Date.now()}.${ext}`);
+    form.append('video_url', videoUrl.split('&t=')[0]);
+    form.append('title', title);
+    form.append('platform', platform);
+    form.append('start_offset_sec', String(offsetSec));
+
+    const data = await fetch(`${API_BASE}/courses/${state.activeCourseId}/ingest-audio`, {
+      method: 'POST',
+      body: form,
+    }).then(async (r) => {
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+      return body;
+    });
+
+    state.lastLessonId = data.lesson_id;
+    state.lastQuestionConceptId = null;
+    state.skippedConceptIds = [];
+    await refreshLessons();
+    await refreshGraph();
+    lessonLabel.textContent = `lección ${data.lesson_order ?? '—'}`;
+    clearQuestionAndGap({ keepLessonLabel: true });
+    await loadCourses(state.activeCourseId);
+    $('btnAsk').disabled = false;
+
+    const warn = data.warning ? `\n⚠️ ${data.warning}` : '';
+    setStatus(
+      $('importStatus'),
+      `Audio transcrito (${data.segments_count ?? 0} segmentos, ${res.durationSec ?? '—'}s, ${data.mode || 'whisper'}) · conceptos: ${data.concepts_created} · aristas: ${data.edges_created ?? 0}${warn}`,
+      data.warning ? 'error' : 'success'
+    );
+    const anchorNote = ` · re-ancladas: ${data.anchor_reanchored ?? 0}` +
+      (data.anchor_dropped ? ` · descartadas: ${data.anchor_dropped}` : '');
+    setStatus(
+      indexStatus,
+      `Indexado (audio · Whisper). lesson_id=${data.lesson_id}\norden real: ${data.lesson_order ?? '—'} · conceptos: ${data.concepts_created} · aristas: ${data.edges_created ?? 0}${anchorNote} · mode: ${data.mode || 'whisper'}${warn}`,
+      data.warning ? 'error' : 'success'
+    );
+  } catch (e) {
+    await stopAudioTimer();
+    state.audioRecording = false;
+    updateAudioButton();
+    setStatus($('importStatus'), `Error al transcribir audio: ${e.message}`, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ---------- Wire up ----------
 $('btnIndex').addEventListener('click', handleIndex);
 $('btnRefresh').addEventListener('click', async () => { await loadHealth(); await loadCourses(state.activeCourseId); await refreshGraph(); });
 $('btnOpenMap').addEventListener('click', () => {
   chrome.tabs.create({ url: chrome.runtime.getURL(`graph.html?courseId=${encodeURIComponent(state.activeCourseId)}`) });
 });
+$('btnEditCourse').addEventListener('click', handleEditCourse);
 $('btnNewCourse').addEventListener('click', handleNewCourse);
+$('btnRebuildEdges').addEventListener('click', handleRebuildEdges);
+$('btnDeleteCourse').addEventListener('click', handleDeleteCourse);
 courseSelect.addEventListener('change', handleCourseChange);
 $('btnAsk').addEventListener('click', handleAsk);
 $('btnSubmitAnswer').addEventListener('click', handleSubmitAnswer);
@@ -626,9 +1137,32 @@ $('btnSkipQuestionReeval').addEventListener('click', handleSkipQuestion);
 $('btnContinueAfterGap').addEventListener('click', handleContinueAfterGap);
 $('btnContinueAfterReeval').addEventListener('click', handleContinueAfterReeval);
 $('btnRetryReeval').addEventListener('click', handleRetryReeval);
+$('btnDetectTracks').addEventListener('click', handleDetectTracks);
+$('btnRecordAudio').addEventListener('click', handleRecordAudio);
+$('subtitleFile').addEventListener('change', handleSubtitleFileChange);
 
 // Init
 (async function init() {
+  // Si la grabación sigue activa tras reabrir el side panel, restaurar el botón de detención.
+  try {
+    const audioStatus = await chrome.runtime.sendMessage({ type: 'GET_TAB_AUDIO_STATUS' });
+    if (audioStatus?.recording) {
+      const session = audioStatus.session || {};
+      state.audioRecording = true;
+      state.audioRecordStartMs = Date.now() - Number(audioStatus.elapsedMs || 0);
+      state.audioStartOffsetSec = Number(session.startOffsetSec) || 0;
+      state.audioTabContext = {
+        tabId: session.tabId,
+        url: session.url,
+        title: session.title,
+        startOffsetSec: state.audioStartOffsetSec,
+      };
+      state.audioTimerId = setInterval(updateAudioButton, 1000);
+      updateAudioButton();
+      setStatus($('importStatus'), 'Hay una grabación de audio activa. Pulsa "Detener e indexar audio" para transcribirla.', 'success');
+    }
+  } catch (_) {}
+
   await loadHealth();
   try {
     await loadCourses();

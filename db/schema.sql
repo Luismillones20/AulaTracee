@@ -86,3 +86,17 @@ ALTER TABLE student_mastery
 
 ALTER TABLE student_mastery
   ADD COLUMN IF NOT EXISTS last_flaw TEXT;
+
+ALTER TABLE courses
+  ADD COLUMN IF NOT EXISTS difficulty_level TEXT NOT NULL DEFAULT 'universitario';
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'courses_difficulty_level_check'
+  ) THEN
+    ALTER TABLE courses
+      ADD CONSTRAINT courses_difficulty_level_check
+      CHECK (difficulty_level IN ('basico', 'universitario', 'preuniversitario_uni'));
+  END IF;
+END $$;

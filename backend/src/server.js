@@ -1,15 +1,65 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import multer from 'multer';
 import { randomUUID } from 'crypto';
 import { query, pool } from './db.js';
-import { obtenerTranscripcionYouTube, extraerConceptos, evaluateAnswer, generarPregunta, evaluarTurnoAgentico, mode } from './aiService.js';
+import { obtenerTranscripcionYouTube, transcribirAudioConWhisper, extraerConceptos, detectarRelaciones, evaluateAnswer, generarPregunta, evaluarTurnoAgentico, mode } from './aiService.js';
 
 dotenv.config();
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3003', 10);
 const DEMO_COURSE_ID = '11111111-1111-1111-1111-111111111111';
+const ALLOWED_PLATFORMS = new Set(['youtube', 'google_drive', 'zoom', 'canvas', 'moodle', 'vimeo', 'panopto', 'html5', 'vtt_srt', 'web_video', 'tab_audio']);
+const uploadAudio = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 },
+}).single('audio');
+
+function audioUploadMiddleware(req, res, next) {
+  uploadAudio(req, res, (err) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError) {
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+      return res.status(status).json({ error: 'Error al subir el archivo de audio', detail: err.message });
+    }
+    return res.status(400).json({ error: 'Error al subir el archivo de audio', detail: err?.message || String(err) });
+  });
+}
+
+class IngestHttpError extends Error {
+  constructor(status, body) {
+    super(body.error || `HTTP ${status}`);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+// Estado efímero en memoria para evaluación numérica (sin cambios de esquema).
+// key: concept_id -> { question, probe_type, expected_answer, numeric_target, solution_steps, ts }
+const questionState = new Map();
+
+function rememberQuestionState(conceptId, payload = {}) {
+  if (!conceptId) return;
+  questionState.set(String(conceptId), {
+    question: String(payload.question || ''),
+    probe_type: payload.probe_type || null,
+    expected_answer: payload.expected_answer ?? null,
+    numeric_target: (payload.numeric_target === null || payload.numeric_target === undefined || payload.numeric_target === '')
+      ? null
+      : Number(payload.numeric_target),
+    solution_steps: payload.solution_steps ?? null,
+    ts: Date.now(),
+  });
+}
+
+function getQuestionState(conceptId, question) {
+  const st = questionState.get(String(conceptId || ''));
+  if (!st) return null;
+  // Si la pregunta cambió mucho, igual devolvemos último estado del concepto (mejor que nada).
+  return st;
+}
 
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
@@ -50,7 +100,7 @@ function buildConceptQuestion(conceptName) {
 app.get('/courses', async (_req, res) => {
   try {
     const r = await query(
-      `SELECT c.id, c.name,
+      `SELECT c.id, c.name, c.domain_profile, c.difficulty_level,
               COUNT(DISTINCT l.id)::int AS lessons_count,
               COUNT(DISTINCT co.id)::int AS concepts_count,
               COUNT(DISTINCT CASE WHEN sm.status = 'weak' THEN co.id END)::int AS weak_count,
@@ -59,7 +109,7 @@ app.get('/courses', async (_req, res) => {
        LEFT JOIN lessons l ON l.course_id = c.id
        LEFT JOIN concepts co ON co.course_id = c.id
        LEFT JOIN student_mastery sm ON sm.concept_id = co.id
-       GROUP BY c.id, c.name
+       GROUP BY c.id, c.name, c.domain_profile, c.difficulty_level
        ORDER BY c.name ASC`
     );
     res.json({ courses: r.rows });
@@ -70,14 +120,106 @@ app.get('/courses', async (_req, res) => {
 });
 
 const DOMAIN_PROFILES = new Set(['quantitative', 'procedural_code', 'argumentative', 'factual_systems']);
+const DIFFICULTY_LEVELS = new Set(['basico', 'universitario', 'preuniversitario_uni']);
 
 function normalizeDomainProfile(v) {
   const p = String(v || 'quantitative').trim();
   return DOMAIN_PROFILES.has(p) ? p : 'quantitative';
 }
 
+function normalizeDifficultyLevel(v, fallback = 'universitario') {
+  const s = String(v || '').trim().toLowerCase();
+  return DIFFICULTY_LEVELS.has(s) ? s : fallback;
+}
+
+function inferDifficultyLevel({ name = '', title = '', text = '' } = {}, fallback = 'universitario') {
+  const n = String([name, title, text].filter(Boolean).join(' '))
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (/\b(colegio|secundaria|primaria|eso|basico|basica)\b/.test(n)) return 'basico';
+  if (/\b(uni|preuniversitario|pre uni|admision|ciclo|cepre|cepusm|san marcos|unmsm|pucp|uni\b|unt|unsa)\b/.test(n)) return 'preuniversitario_uni';
+  if (/\b(universitario|calculo|algebra lineal|fisica i|quimica general|estadistica)\b/.test(n)) return 'universitario';
+  return fallback;
+}
+
 function defaultEvidence() {
   return { application_passed: false, error_spot_passed: false, transfer_passed: false, post_jump_only: false };
+}
+
+/**
+ * Crea aristas de prerrequisito dentro de UN curso usando el detector de aiService.
+ * - targetIds: si se indica, solo se generan aristas hacia esos conceptos (lección recién indexada).
+ * - replace: borra antes TODAS las aristas del curso (para recalcular el grafo completo).
+ * Devuelve cuántas aristas se insertaron realmente.
+ */
+async function applyRelationEdges(client, courseId, { targetIds = null, replace = false } = {}) {
+  const rows = (await client.query(
+    `SELECT c.id, c.name, c.exact_quote, c.timestamp_sec, l.lesson_order
+     FROM concepts c
+     JOIN lessons l ON l.id = c.lesson_id
+     WHERE c.course_id = $1
+     ORDER BY l.lesson_order ASC, c.timestamp_sec ASC`,
+    [courseId]
+  )).rows;
+
+  if (replace) {
+    await client.query(
+      `DELETE FROM concept_edges e
+       USING concepts pc, concepts dc
+       WHERE e.prerequisite_id = pc.id
+         AND e.dependent_id = dc.id
+         AND pc.course_id = $1
+         AND dc.course_id = $1`,
+      [courseId]
+    );
+  }
+
+  if (rows.length < 2) {
+    return { edges_created: 0, candidates: 0, mode: 'deterministic' };
+  }
+
+  const detection = await detectarRelaciones({
+    concepts: rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      exact_quote: r.exact_quote,
+      lesson_order: r.lesson_order,
+      timestamp_sec: r.timestamp_sec,
+    })),
+    targetIds,
+  });
+
+  const orderIndex = new Map(rows.map((r, i) => [String(r.id), i]));
+  let edgesCreated = 0;
+
+  for (const rel of detection.relations || []) {
+    const preId = String(rel.prerequisite_id || '');
+    const depId = String(rel.dependent_id || '');
+    if (!orderIndex.has(preId) || !orderIndex.has(depId) || preId === depId) continue;
+    if (orderIndex.get(preId) >= orderIndex.get(depId)) continue; // siempre anterior -> posterior
+
+    const exists = (await client.query(
+      `SELECT 1 FROM concept_edges WHERE prerequisite_id = $1 AND dependent_id = $2 LIMIT 1`,
+      [preId, depId]
+    )).rows[0];
+    if (exists) continue;
+
+    await client.query(
+      `INSERT INTO concept_edges (id, prerequisite_id, dependent_id, justification, confidence)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [
+        randomUUID(),
+        preId,
+        depId,
+        String(rel.justification || 'Relación detectada entre conceptos del curso.').slice(0, 500),
+        Math.min(0.95, Math.max(0.5, Number(rel.confidence) || 0.7)),
+      ]
+    );
+    edgesCreated++;
+  }
+
+  return { edges_created: edgesCreated, candidates: (detection.relations || []).length, mode: detection.mode };
 }
 
 function normalizeEvidence(evidence) {
@@ -117,51 +259,155 @@ function canMarkMastered(evidence, { hasPostJump = false, verdict = 'correct' } 
 
 // 0b) POST /courses (crear curso)
 app.post('/courses', async (req, res) => {
-  const { name, domain_profile } = req.body || {};
+  const { name, domain_profile, difficulty_level } = req.body || {};
   const cleanName = String(name || '').trim();
   if (!cleanName) return res.status(400).json({ error: 'name es requerido' });
   const domainProfile = normalizeDomainProfile(domain_profile);
+  const difficultyLevel = difficulty_level
+    ? normalizeDifficultyLevel(difficulty_level)
+    : inferDifficultyLevel({ name: cleanName });
   try {
     const id = randomUUID();
     await query(
-      `INSERT INTO courses (id, name, domain_profile) VALUES ($1, $2, $3)`,
-      [id, cleanName, domainProfile]
+      `INSERT INTO courses (id, name, domain_profile, difficulty_level) VALUES ($1, $2, $3, $4)`,
+      [id, cleanName, domainProfile, difficultyLevel]
     );
-    res.status(201).json({ id, name: cleanName, domain_profile: domainProfile });
+    res.status(201).json({ id, name: cleanName, domain_profile: domainProfile, difficulty_level: difficultyLevel });
   } catch (err) {
     console.error('POST /courses error', err);
     res.status(500).json({ error: 'Error al crear curso', detail: err.message });
   }
 });
 
-// 1) POST /courses/:id/ingest
-app.post('/courses/:id/ingest', async (req, res) => {
+// 0c) DELETE /courses/:id (eliminar curso y su contenido por cascade)
+app.delete('/courses/:id', async (req, res) => {
   const courseId = req.params.id;
-  const { title, video_url, lesson_order } = req.body || {};
   if (!isUuid(courseId)) return res.status(400).json({ error: 'course_id inválido (UUID requerido)' });
-  if (!title || !video_url) {
-    return res.status(400).json({ error: 'title y video_url son requeridos' });
+  try {
+    const r = await query('DELETE FROM courses WHERE id = $1 RETURNING id, name', [courseId]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Curso no encontrado' });
+    res.json({ ok: true, deleted: r.rows[0] });
+  } catch (err) {
+    console.error('DELETE /courses/:id error', err);
+    res.status(500).json({ error: 'Error al eliminar curso', detail: err.message });
   }
-  // lesson_order: solo aceptar valor explícito pequeño/válido (input manual). Si no, se calcula en DB.
-  const explicitOrder = (lesson_order !== undefined && lesson_order !== null && String(lesson_order).trim() !== '')
-    ? parseInt(lesson_order, 10)
-    : null;
-  if (explicitOrder !== null && (Number.isNaN(explicitOrder) || explicitOrder < 1 || explicitOrder > 50)) {
-    return res.status(400).json({ error: 'lesson_order manual inválido (usa 1..50) o omítelo para autocalcular' });
-  }
+});
 
+// 0d) PATCH /courses/:id (renombrar curso; opcionalmente cambiar perfil de dominio)
+app.patch('/courses/:id', async (req, res) => {
+  const courseId = req.params.id;
+  if (!isUuid(courseId)) return res.status(400).json({ error: 'course_id inválido (UUID requerido)' });
+  const { name, domain_profile, difficulty_level } = req.body || {};
+  const cleanName = String(name || '').trim();
+  if (!cleanName) return res.status(400).json({ error: 'name es requerido' });
+  if (cleanName.length > 200) return res.status(400).json({ error: 'name demasiado largo (máx. 200 caracteres)' });
+
+  const sets = ['name = $1'];
+  const params = [cleanName];
+  if (domain_profile !== undefined) {
+    sets.push(`domain_profile = $${params.length + 1}`);
+    params.push(normalizeDomainProfile(domain_profile));
+  }
+  if (difficulty_level !== undefined) {
+    sets.push(`difficulty_level = $${params.length + 1}`);
+    params.push(normalizeDifficultyLevel(difficulty_level));
+  }
+  params.push(courseId);
+
+  try {
+    const r = await query(
+      `UPDATE courses SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING id, name, domain_profile, difficulty_level`,
+      params
+    );
+    if (!r.rows[0]) return res.status(404).json({ error: 'Curso no encontrado' });
+    res.json(r.rows[0]);
+  } catch (err) {
+    console.error('PATCH /courses/:id error', err);
+    res.status(500).json({ error: 'Error al renombrar curso', detail: err.message });
+  }
+});
+
+// 0e) POST /courses/:id/edges/rebuild (recalcular TODAS las relaciones del curso)
+app.post('/courses/:id/edges/rebuild', async (req, res) => {
+  const courseId = req.params.id;
+  if (!isUuid(courseId)) return res.status(400).json({ error: 'course_id inválido (UUID requerido)' });
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const result = await applyRelationEdges(client, courseId, { replace: true });
+    await client.query('COMMIT');
+    console.log(`[edges] rebuild course=${courseId} nuevas=${result.edges_created} candidatos=${result.candidates} mode=${result.mode}`);
+    res.json({ ok: true, course_id: courseId, ...result });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('POST /courses/:id/edges/rebuild error', err);
+    res.status(500).json({ error: 'Error al recalcular relaciones', detail: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+function normalizeTranscriptChunks(input) {
+  if (!Array.isArray(input)) return [];
+  const out = [];
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue;
+    const start = Number(item.start_sec);
+    const end = Number(item.end_sec);
+    const content = String(item.content ?? item.text ?? '').replace(/\s+/g, ' ').trim();
+    if (!Number.isFinite(start) || start < 0) continue;
+    if (!Number.isFinite(end) || end < start) continue;
+    if (!content) continue;
+    const fineItems = Array.isArray(item.items) && item.items.length
+      ? item.items.map((it) => ({
+          start_sec: Math.floor(Number(it.start_sec ?? it.start ?? start)),
+          end_sec: Math.floor(Number(it.end_sec ?? it.end ?? end)),
+          text: String(it.text ?? it.content ?? '').replace(/\s+/g, ' ').trim(),
+        })).filter((it) => it.text)
+      : [{ start_sec: Math.floor(start), end_sec: Math.floor(end), text: content }];
+
+    out.push({
+      id: `C${out.length}`,
+      start_sec: Math.floor(start),
+      end_sec: Math.floor(end),
+      content,
+      // Conservamos cues/subtítulos individuales para alinear el timestamp exacto de la cita.
+      items: fineItems,
+    });
+  }
+  return out;
+}
+
+// Pipeline compartido por /ingest (subtítulos/YouTube) y /ingest-audio (Whisper).
+// `resolveTranscript` se llama tras la cache y debe devolver { chunks, source } o lanzar IngestHttpError.
+async function runIngestPipeline(client, {
+  courseId, title, videoUrl, platformValue, explicitOrder = null, forceReindex = false,
+  snapshotDataUrl = null, skipCache = false, resolveTranscript,
+  responseModeOverride = null, extraResponse = {}, logLabel = 'ingest',
+}) {
+  await client.query('BEGIN');
+  try {
+    const inferredDifficulty = inferDifficultyLevel({ name: title || '' });
     await client.query(
-      `INSERT INTO courses (id, name, domain_profile) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING`,
-      [courseId, courseId === DEMO_COURSE_ID ? 'Cálculo I - Demo' : `Curso ${courseId.slice(0, 8)}`, 'quantitative']
+      `INSERT INTO courses (id, name, domain_profile, difficulty_level)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (id) DO NOTHING`,
+      [courseId, courseId === DEMO_COURSE_ID ? 'Cálculo I - Demo' : `Curso ${courseId.slice(0, 8)}`, 'quantitative', inferredDifficulty]
+    );
+    // si el curso ya existía con default pero el título da señal clara (UNI/admisión), actualizar
+    await client.query(
+      `UPDATE courses
+          SET difficulty_level = $2
+        WHERE id = $1
+          AND difficulty_level = 'universitario'
+          AND $2 <> 'universitario'`,
+      [courseId, inferredDifficulty]
     );
 
     // Reusar lección si ya existe misma URL en ESTE curso (evita duplicados / mezclas por orden)
     let lesson = (await client.query(
       `SELECT * FROM lessons WHERE course_id = $1 AND video_url = $2 ORDER BY lesson_order ASC LIMIT 1`,
-      [courseId, video_url]
+      [courseId, videoUrl]
     )).rows[0];
 
     let lessonId;
@@ -169,7 +415,36 @@ app.post('/courses/:id/ingest', async (req, res) => {
     if (lesson) {
       lessonId = lesson.id;
       orderNum = lesson.lesson_order;
-      await client.query(`UPDATE lessons SET title = $1 WHERE id = $2`, [title, lessonId]);
+      await client.query(`UPDATE lessons SET title = $1, platform = $2 WHERE id = $3`, [title, platformValue, lessonId]);
+
+      // Caché por video_url + course_id: si ya está indexada y no se fuerza reindex, devolver lo guardado.
+      if (!skipCache && !forceReindex) {
+        const existingConcepts = (await client.query(
+          `SELECT id, name, exact_quote, visual_ocr, timestamp_sec
+           FROM concepts
+           WHERE lesson_id = $1 AND course_id = $2
+           ORDER BY timestamp_sec ASC`,
+          [lessonId, courseId]
+        )).rows;
+        if (existingConcepts.length > 0) {
+          await client.query('COMMIT');
+          return {
+            lesson_id: lessonId,
+            lesson_order: orderNum,
+            concepts_created: 0,
+            edges_created: 0,
+            mode: 'cache',
+            warning: null,
+            cached: true,
+            concepts: existingConcepts,
+            concepts_count: existingConcepts.length,
+            anchor_reanchored: 0,
+            anchor_dropped: 0,
+            anchor_warnings: [],
+            ...extraResponse,
+          };
+        }
+      }
     } else {
       if (explicitOrder !== null) {
         // Manual (1..50) solo si no colisiona; si colisiona, calcular siguiente.
@@ -197,55 +472,69 @@ app.post('/courses/:id/ingest', async (req, res) => {
       lessonId = randomUUID();
       await client.query(
         `INSERT INTO lessons (id, course_id, title, video_url, lesson_order, platform)
-         VALUES ($1,$2,$3,$4,$5,'youtube')`,
-        [lessonId, courseId, title, video_url, orderNum]
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [lessonId, courseId, title, videoUrl, orderNum, platformValue]
       );
     }
 
-    // 1) Obtener transcripción REAL (obligatoria). Prohibido mock/fallback inventado.
-    let transcript;
-    try {
-      transcript = await obtenerTranscripcionYouTube(video_url);
-    } catch (transcriptErr) {
-      await client.query('ROLLBACK');
-      const detail = transcriptErr?.message || String(transcriptErr);
-      console.error('[ingest] Transcripción falló. NO se llamará al LLM ni se guardará mock.', { courseId, video_url, detail });
-      return res.status(422).json({
-        error: 'No se pudo obtener la transcripción del video',
-        detail,
+    // 1) Obtener transcripción vía callback (subtítulos provistos / YouTube / Whisper)
+    const resolved = await resolveTranscript({ lessonId, orderNum, courseId, videoUrl });
+    const transcriptChunks = normalizeTranscriptChunks(resolved?.chunks);
+    const transcriptSource = resolved?.source || 'provided';
+
+    if (!Array.isArray(transcriptChunks) || transcriptChunks.length === 0) {
+      throw new IngestHttpError(422, {
+        error: 'La transcripción está vacía',
+        detail: 'La transcripción quedó vacía tras validación; no se guarda mock.',
       });
     }
 
-    const transcriptChunks = Array.isArray(transcript?.chunks) ? transcript.chunks : [];
-    if (transcriptChunks.length === 0) {
-      await client.query('ROLLBACK');
-      const detail = 'La transcripción se obtuvo pero no produjo chunks utilizables.';
-      console.error('[ingest] ' + detail, { courseId, video_url });
-      return res.status(422).json({
-        error: 'No se pudo obtener la transcripción del video',
-        detail,
-      });
+    // 2) Extraer conceptos SOLO con chunks reales (valida citas en código). Prohibido mock.
+    // snapshot_data_url: aceptado para flujo universal; se usará para visual_ocr cuando
+    // haya proveedor con visión configurado. Por ahora no bloquea ni activa mock.
+    if (snapshotDataUrl) {
+      console.log(`[${logLabel}] snapshot_data_url recibido (${Math.round(snapshotDataUrl.length/1024)}KB) · se omite enriquecimiento visual (sin proveedor de visión activo)`);
     }
-
-    console.log(`[ingest] transcript OK source=${transcript.source} chunks=${transcriptChunks.length} max_sec=${transcript.max_sec}`);
-
-    // 2) Extraer conceptos SOLO con chunks reales (valida citas en código)
     let aiResult;
     try {
       aiResult = await extraerConceptos({
-        youtubeUrl: video_url,
+        youtubeUrl: videoUrl,
         lessonOrder: orderNum,
         lessonTitle: title,
         transcriptChunks,
       });
     } catch (extractErr) {
-      await client.query('ROLLBACK');
       const detail = extractErr?.message || String(extractErr);
-      console.error('[ingest] Extracción falló (sin mock).', { courseId, video_url, detail });
-      return res.status(422).json({
+      console.error(`[${logLabel}] Extracción falló (sin mock).`, { courseId, videoUrl, detail });
+      throw new IngestHttpError(422, {
         error: 'No se pudieron extraer conceptos verificables desde la transcripción',
         detail,
       });
+    }
+
+    // forceReindex debe reemplazar, no acumular: los conceptos/chunks de la pasada anterior
+    // seguían en el grafo aunque la nueva extracción ya estuviera corregida.
+    if (forceReindex) {
+      const removed = await client.query(
+        `DELETE FROM concepts WHERE lesson_id = $1 AND course_id = $2`,
+        [lessonId, courseId]
+      );
+      await client.query(`DELETE FROM chunks WHERE lesson_id = $1`, [lessonId]);
+      console.log(`[${logLabel}] forceReindex: eliminados ${removed.rowCount} conceptos anteriores de la lección ${orderNum}`);
+    }
+
+    // Persistir chunks reales para contexto de preguntas (±90s). Sin embeddings.
+    const existingChunks = (await client.query(`SELECT 1 FROM chunks WHERE lesson_id = $1 LIMIT 1`, [lessonId])).rows[0];
+    if (!existingChunks) {
+      for (const ch of transcriptChunks) {
+        const content = String(ch.content || '').trim();
+        if (!content) continue;
+        await client.query(
+          `INSERT INTO chunks (id, lesson_id, start_sec, end_sec, content, embedding)
+           VALUES ($1,$2,$3,$4,$5,NULL)`,
+          [randomUUID(), lessonId, Math.max(0, parseInt(ch.start_sec || 0, 10)), Math.max(0, parseInt(ch.end_sec || 0, 10)), content]
+        );
+      }
     }
 
     let conceptsCreated = 0;
@@ -290,60 +579,193 @@ app.post('/courses/:id/ingest', async (req, res) => {
       );
     }
 
-    // Heurística de arista (demo determinista): solo dentro del MISMO curso.
-    // Si esta es la lección 2+ y existe "Derivada como pendiente" en ESTE curso, enlazar.
-    if (orderNum >= 2 && createdConceptIds.length > 0) {
-      const prereq = (await client.query(
-        `SELECT c.id FROM concepts c
-         JOIN lessons l ON l.id = c.lesson_id
-         WHERE c.course_id = $1 AND lower(c.name) = lower($2)
-         ORDER BY l.lesson_order ASC LIMIT 1`,
-        [courseId, 'Derivada como pendiente']
-      )).rows[0];
-      const dependent = (await client.query(
-        `SELECT id, name FROM concepts WHERE id = $1 AND course_id = $2`,
-        [createdConceptIds[createdConceptIds.length - 1], courseId]
-      )).rows[0];
-      if (prereq && dependent && prereq.id !== dependent.id) {
-        // Verificar que ambos conceptos pertenezcan al mismo curso antes de crear la arista
-        const sameCourse = (await client.query(
-          `SELECT COUNT(*)::int AS n FROM concepts WHERE id = ANY($1::uuid[]) AND course_id = $2`,
-          [[prereq.id, dependent.id], courseId]
-        )).rows[0]?.n;
-        if (sameCourse === 2) {
-          const existingEdge = (await client.query(
-            `SELECT id FROM concept_edges WHERE prerequisite_id=$1 AND dependent_id=$2 LIMIT 1`,
-            [prereq.id, dependent.id]
-          )).rows[0];
-          if (!existingEdge) {
-            await client.query(
-              `INSERT INTO concept_edges (id, prerequisite_id, dependent_id, justification, confidence)
-               VALUES ($1,$2,$3,$4,$5)`,
-              [randomUUID(), prereq.id, dependent.id, `La lección ${orderNum} requiere comprender "Derivada como pendiente" antes de "${dependent.name}".`, 0.9]
-            );
-            edgesCreated++;
-          }
-        }
-      }
+    // Relaciones reales: la lección nueva se conecta con conceptos anteriores del MISMO curso.
+    // Reemplaza la antigua heurística hardcodeada a "Derivada como pendiente".
+    if (createdConceptIds.length > 0) {
+      const relResult = forceReindex
+        ? await applyRelationEdges(client, courseId, { replace: true })
+        : await applyRelationEdges(client, courseId, { targetIds: createdConceptIds });
+      edgesCreated = relResult.edges_created;
+      console.log(`[edges] course=${courseId} lesson=${orderNum} nuevas=${edgesCreated} candidatos=${relResult.candidates} mode=${relResult.mode}`);
     }
 
     await client.query('COMMIT');
-    const responseMode = (aiResult.mode === 'mock-fallback') ? 'mock_fallback' : (aiResult.mode || mode());
-    const warning = aiResult.warning || (responseMode === 'mock' ? 'Modo mock activo (sin OPENAI_API_KEY/GEMINI_API_KEY). No se usó IA real.' : null);
-    if (warning) console.warn(`[ingest] course=${courseId} lesson=${lessonId} mode=${responseMode} warning=${warning}`);
-    console.log(`[ingest] course=${courseId} lesson=${lessonId} order=${orderNum} concepts=${conceptsCreated} mode=${responseMode}`);
-    res.json({
+    const responseMode = responseModeOverride
+      || ((aiResult.mode === 'mock-fallback') ? 'mock_fallback' : (aiResult.mode || mode()));
+    const warning = aiResult.warning || null;
+    if (warning) console.warn(`[${logLabel}] course=${courseId} lesson=${lessonId} mode=${responseMode} warning=${warning}`);
+    console.log(`[${logLabel}] course=${courseId} lesson=${lessonId} order=${orderNum} concepts=${conceptsCreated} mode=${responseMode} source=${transcriptSource}`);
+
+    // devolver conceptos guardados para verificación/debug (timestamps alineados)
+    const savedConcepts = (await client.query(
+      `SELECT id, name, exact_quote, visual_ocr, timestamp_sec
+       FROM concepts WHERE lesson_id = $1 AND course_id = $2
+       ORDER BY timestamp_sec ASC`,
+      [lessonId, courseId]
+    )).rows;
+
+    return {
       lesson_id: lessonId,
       lesson_order: orderNum,
       concepts_created: conceptsCreated,
       edges_created: edgesCreated,
       mode: responseMode,
       warning,
-    });
+      concepts: savedConcepts,
+      concepts_count: savedConcepts.length,
+      anchor_reanchored: aiResult?.anchor_reanchored || 0,
+      anchor_dropped: aiResult?.anchor_dropped || 0,
+      anchor_warnings: aiResult?.anchor_warnings || [],
+      transcript_source: transcriptSource,
+      chunks_count: transcriptChunks.length,
+      ...extraResponse,
+    };
   } catch (err) {
+    if (err instanceof IngestHttpError) {
+      await client.query('ROLLBACK');
+      throw err;
+    }
     await client.query('ROLLBACK');
+    throw err;
+  }
+}
+
+// 1) POST /courses/:id/ingest
+app.post('/courses/:id/ingest', async (req, res) => {
+  const courseId = req.params.id;
+  const { title, video_url, lesson_order, transcript, platform, forceReindex } = req.body || {};
+  if (!isUuid(courseId)) return res.status(400).json({ error: 'course_id inválido (UUID requerido)' });
+  if (!title || !video_url) {
+    return res.status(400).json({ error: 'title y video_url son requeridos' });
+  }
+  // lesson_order: solo aceptar valor explícito pequeño/válido (input manual). Si no, se calcula en DB.
+  const explicitOrder = (lesson_order !== undefined && lesson_order !== null && String(lesson_order).trim() !== '')
+    ? parseInt(lesson_order, 10)
+    : null;
+  if (explicitOrder !== null && (Number.isNaN(explicitOrder) || explicitOrder < 1 || explicitOrder > 50)) {
+    return res.status(400).json({ error: 'lesson_order manual inválido (usa 1..50) o omítelo para autocalcular' });
+  }
+
+  const { snapshot_data_url } = req.body || {};
+  const transcriptProvided = Object.prototype.hasOwnProperty.call(req.body || {}, 'transcript');
+  const hasTranscriptInput = Array.isArray(transcript) && transcript.length > 0;
+  const providedChunks = hasTranscriptInput ? normalizeTranscriptChunks(transcript) : null;
+  if (transcriptProvided && (!Array.isArray(providedChunks) || providedChunks.length === 0)) {
+    return res.status(422).json({
+      error: 'La transcripción proporcionada está vacía o no es válida',
+      detail: 'Cada bloque debe tener start_sec numérico >= 0, end_sec >= start_sec y content no vacío.',
+    });
+  }
+  let platformValue = String(platform || (hasTranscriptInput ? 'web_video' : 'youtube')).trim().toLowerCase() || 'youtube';
+  if (!ALLOWED_PLATFORMS.has(platformValue)) platformValue = hasTranscriptInput ? 'web_video' : 'youtube';
+  const snapshotDataUrl = (typeof snapshot_data_url === 'string' && snapshot_data_url.startsWith('data:image/'))
+    ? snapshot_data_url.slice(0, 2_500_000) // límite defensivo
+    : null;
+
+  const client = await pool.connect();
+  try {
+    const payload = await runIngestPipeline(client, {
+      courseId,
+      title,
+      videoUrl: video_url,
+      platformValue,
+      explicitOrder,
+      forceReindex: !!forceReindex,
+      snapshotDataUrl,
+      resolveTranscript: async () => {
+        if (hasTranscriptInput) {
+          const transcriptMaxSec = providedChunks.reduce((m, c) => Math.max(m, Number(c.end_sec || 0)), 0);
+          console.log(`[ingest] transcript PROVIDED source=provided:${platformValue} chunks=${providedChunks.length} max_sec=${transcriptMaxSec}`);
+          return { chunks: providedChunks, source: `provided:${platformValue}` };
+        }
+        let transcript;
+        try {
+          transcript = await obtenerTranscripcionYouTube(video_url);
+        } catch (transcriptErr) {
+          const detail = transcriptErr?.message || String(transcriptErr);
+          console.error('[ingest] Transcripción falló. NO se llamará al LLM ni se guardará mock.', { courseId, video_url, detail });
+          throw new IngestHttpError(422, { error: 'No se pudo obtener la transcripción del video', detail });
+        }
+        const chunks = Array.isArray(transcript?.chunks) ? normalizeTranscriptChunks(transcript.chunks) : [];
+        console.log(`[ingest] transcript OK source=${transcript?.source || 'youtube'} chunks=${chunks.length} max_sec=${transcript?.max_sec ?? null}`);
+        return { chunks, source: transcript?.source || 'youtube' };
+      },
+    });
+    res.json(payload);
+  } catch (err) {
+    if (err instanceof IngestHttpError) return res.status(err.status).json(err.body);
     console.error('POST /courses/:id/ingest error', err);
     res.status(500).json({ error: 'Error al ingestar la clase', detail: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// 1b) POST /courses/:id/ingest-audio - audio de pestaña -> Whisper -> mismo pipeline de conceptos/grafo
+app.post('/courses/:id/ingest-audio', audioUploadMiddleware, async (req, res) => {
+  const courseId = req.params.id;
+  if (!isUuid(courseId)) return res.status(400).json({ error: 'course_id inválido (UUID requerido)' });
+  if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+    return res.status(400).json({ error: 'Se requiere un archivo de audio no vacío en el campo "audio".' });
+  }
+
+  const { video_url, title, platform, start_offset_sec, forceReindex } = req.body || {};
+  const videoUrl = String(video_url || `local://audio/${Date.now()}`).split('&t=')[0];
+  const safeTitle = String(title || '').trim() || 'Clase (audio)';
+  let platformValue = String(platform || 'tab_audio').trim().toLowerCase() || 'tab_audio';
+  if (!ALLOWED_PLATFORMS.has(platformValue)) platformValue = 'tab_audio';
+  const rawOffset = Number(start_offset_sec);
+  const offsetSec = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+
+  let transcription;
+  try {
+    transcription = await transcribirAudioConWhisper(req.file.buffer, req.file.originalname, req.file.mimetype);
+  } catch (err) {
+    console.error('[ingest-audio] Transcripción Whisper falló (sin mock).', err?.message || err);
+    return res.status(422).json({ error: 'No se pudo transcribir el audio', detail: err?.message || String(err) });
+  }
+
+  const segments = (transcription.segments || [])
+    .map((s) => {
+      const start = Math.max(0, Math.floor(Number(s.start_sec) + offsetSec));
+      const end = Math.max(start, Math.floor(Number(s.end_sec) + offsetSec));
+      return { start_sec: start, end_sec: end, content: String(s.content || '').trim() };
+    })
+    .filter((s) => s.content);
+  if (segments.length === 0) {
+    return res.status(422).json({
+      error: 'La transcripción de audio quedó vacía',
+      detail: 'Whisper no devolvió segmentos utilizables. No se guarda mock.',
+    });
+  }
+  console.log(`[ingest-audio] whisper segments=${segments.length} offset=${offsetSec} provider=${transcription.provider} model=${transcription.model}`);
+
+  const client = await pool.connect();
+  try {
+    const payload = await runIngestPipeline(client, {
+      courseId,
+      title: safeTitle,
+      videoUrl,
+      platformValue,
+      explicitOrder: null,
+      forceReindex: forceReindex === true || forceReindex === 'true',
+      snapshotDataUrl: null,
+      skipCache: true,
+      logLabel: 'ingest-audio',
+      responseModeOverride: 'whisper',
+      extraResponse: {
+        segments_count: segments.length,
+        start_offset_sec: offsetSec,
+        audio_duration_sec: transcription.duration,
+        whisper_provider: transcription.provider,
+      },
+      resolveTranscript: async () => ({ chunks: segments, source: 'whisper' }),
+    });
+    res.json(payload);
+  } catch (err) {
+    if (err instanceof IngestHttpError) return res.status(err.status).json(err.body);
+    console.error('POST /courses/:id/ingest-audio error', err);
+    res.status(500).json({ error: 'Error al ingestar el audio', detail: err.message });
   } finally {
     client.release();
   }
@@ -370,8 +792,9 @@ app.get('/courses/:id/graph', async (req, res) => {
     const edgesRes = await query(
       `SELECT e.id, e.prerequisite_id, e.dependent_id, e.justification, e.confidence
        FROM concept_edges e
+       JOIN concepts pc ON pc.id = e.prerequisite_id
        JOIN concepts c ON c.id = e.dependent_id
-       WHERE c.course_id = $1`,
+       WHERE c.course_id = $1 AND pc.course_id = $1`,
       [courseId]
     );
     res.json({ course_id: courseId, nodes: nodesRes.rows, edges: edgesRes.rows });
@@ -394,6 +817,13 @@ app.get('/lessons/:id/question', async (req, res) => {
     const lessonRes = await query(`SELECT id, course_id FROM lessons WHERE id = $1`, [lessonId]);
     const lesson = lessonRes.rows[0];
     if (!lesson) return res.status(404).json({ error: 'Lección no encontrada' });
+
+    const lessonInfo = (await query(
+      `SELECT l.id, l.title, l.course_id, co.domain_profile, co.difficulty_level, co.name AS course_name
+       FROM lessons l JOIN courses co ON co.id = l.course_id WHERE l.id = $1`,
+      [lessonId]
+    )).rows[0];
+    const difficultyLevel = normalizeDifficultyLevel(lessonInfo?.difficulty_level || inferDifficultyLevel({ name: lessonInfo?.course_name || '', title: lessonInfo?.title || '' }));
 
     // Traer conceptos de la lección + del curso (fallback) para poder "seguir avanzando"
     const conceptsRes = await query(
@@ -464,15 +894,30 @@ app.get('/lessons/:id/question', async (req, res) => {
     const evidence = normalizeEvidence(chosen.evidence || defaultEvidence());
     const probeType = ['application', 'error_spot', 'transfer'].find((p) => !evidence[`${p}_passed`]) || 'application';
 
+    // Contexto real del tramo de la clase (±90s) para que la pregunta salga de lo enseñado.
+    const contextWindowSec = 90;
+    const contextRows = (await query(
+      `SELECT content
+       FROM chunks
+       WHERE lesson_id = $1
+         AND start_sec <= $2
+         AND end_sec >= $3
+       ORDER BY start_sec ASC
+       LIMIT 8`,
+      [chosen.lesson_id || lessonId, Number(chosen.timestamp_sec || 0) + contextWindowSec, Math.max(0, Number(chosen.timestamp_sec || 0) - contextWindowSec)]
+    )).rows;
+    const conceptContext = contextRows.map((r) => String(r.content || '')).join(' ').replace(/\s+/g, ' ').trim().slice(0, 1800);
+
     let q;
     try {
       q = await generarPregunta(
-        { name: chosen.name, exact_quote: chosen.exact_quote, visual_ocr: chosen.visual_ocr },
+        { name: chosen.name, exact_quote: chosen.exact_quote, visual_ocr: chosen.visual_ocr, timestamp_sec: chosen.timestamp_sec },
         prereq ? { name: prereq.prerequisite_name, exact_quote: prereq.exact_quote } : null,
         domainProfile,
         evidence,
         chosen.last_flaw || null,
-        probeType
+        probeType,
+        { difficultyLevel, lessonTitle: lessonInfo?.title || '', contextChunks: conceptContext }
       );
     } catch (_e) {
       q = {
@@ -480,8 +925,13 @@ app.get('/lessons/:id/question', async (req, res) => {
         probe_type: probeType,
         expected_focus: 'Aplicación básica',
         verification_hint: 'Explica con un ejemplo concreto.',
+        expected_answer: null,
+        numeric_target: null,
+        solution_steps: null,
       };
     }
+
+    rememberQuestionState(chosen.id, q);
 
     res.json({
       lesson_id: lessonId,
@@ -494,6 +944,7 @@ app.get('/lessons/:id/question', async (req, res) => {
       expected_focus: q.expected_focus || null,
       verification_hint: q.verification_hint || null,
       domain_profile: domainProfile,
+      // Se guardan en estado servidor para evaluar; no se muestran al alumno en la UI.
     });
   } catch (err) {
     console.error('GET /lessons/:id/question error', err);
@@ -541,6 +992,8 @@ app.post('/evaluate', async (req, res) => {
       ? probe_type
       : (['application', 'error_spot', 'transfer'].find((p) => !prevEvidence[`${p}_passed`]) || 'application');
 
+    const qState = getQuestionState(concept_id, question);
+
     const evalResult = await evaluarTurnoAgentico({
       concepto: { name: concept.name, exact_quote: concept.exact_quote, visual_ocr: concept.visual_ocr },
       prerrequisito: prereq ? { name: prereq.prerequisite_name, exact_quote: prereq.exact_quote } : null,
@@ -551,6 +1004,9 @@ app.post('/evaluate', async (req, res) => {
       evidence: prevEvidence,
       sessionTurns: prevTurns,
       hasPostJump,
+      expectedAnswer: qState?.expected_answer ?? null,
+      numericTarget: qState?.numeric_target ?? null,
+      solutionSteps: qState?.solution_steps ?? null,
     });
 
     const nextTurns = prevTurns + 1;

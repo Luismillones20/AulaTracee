@@ -3,11 +3,11 @@
   "name": "AulaTrace",
   "version": "1.0.0",
   "description": "Diagnóstico de brechas de aprendizaje entre clases grabadas.",
-  "permissions": ["sidePanel", "activeTab", "scripting", "tabs", "storage"],
+  "permissions": ["sidePanel", "activeTab", "scripting", "tabs", "storage", "tabCapture", "offscreen", "contextMenus", "commands"],
   "host_permissions": [
+    "<all_urls>",
     "http://localhost:3001/*",
-    "http://localhost:3003/*",
-    "https://www.youtube.com/*"
+    "http://localhost:3003/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -18,11 +18,23 @@
   "side_panel": {
     "default_path": "sidepanel.html"
   },
+  "commands": {
+    "start-audio-capture": {
+      "suggested_key": { "default": "Alt+Shift+R" },
+      "description": "Grabar audio de la pestaña activa (AulaTrace)"
+    }
+  },
   "content_scripts": [
     {
-      "matches": ["https://www.youtube.com/*"],
+      "matches": ["https://www.youtube.com/*", "https://*.youtube.com/*", "https://drive.google.com/*", "https://*.zoom.us/*", "https://zoom.us/*", "https://vimeo.com/*", "https://*.vimeo.com/*", "https://*.instructure.com/*", "https://*.panopto.com/*", "https://*.panopto.eu/*"],
       "js": ["content.js"],
       "run_at": "document_idle"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
     }
   ]
 }

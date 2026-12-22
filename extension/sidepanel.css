@@ -60,13 +60,24 @@ h2 { font-size: 14px; margin: 0; }
 .mini-graph { min-height: 180px; max-height: 300px; overflow: auto; padding: 6px; background: #121722; border: 1px solid #232a38; border-radius: 10px; }
 .mini-graph svg { display: block; }
 .small-btn { padding: 6px 8px; font-size: 11px; }
+.btn-danger { color: #fca5a5 !important; border-color: #5a2a2a !important; background: #1a1214 !important; }
+.btn-danger:hover:not(:disabled) { background: #2a1518 !important; }
 
-.course-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.course-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
 .course-select {
-  flex: 1; min-width: 0; background: #10141c; color: var(--text); border: 1px solid #30384a;
+  flex: 1 1 150px; min-width: 0; background: #10141c; color: var(--text); border: 1px solid #30384a;
   border-radius: 8px; padding: 9px 10px; font-size: 12px; font-family: inherit;
 }
 .course-select:focus { outline: 1px solid #4e6ea3; border-color: #4e6ea3; }
+
+.other-platform { margin-top: 12px; padding-top: 10px; border-top: 1px dashed #2a3140; }
+.file-input { width: 100%; font-size: 11px; color: var(--muted); }
+.text-input {
+  width: 100%; margin-top: 8px; background: #10141c; color: var(--text);
+  border: 1px solid #30384a; border-radius: 8px; padding: 8px 10px;
+  font-size: 12px; font-family: inherit;
+}
+.text-input:focus { outline: 1px solid #4e6ea3; border-color: #4e6ea3; }
 
 .question-box { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
 .question-meta { margin-bottom: 8px; }

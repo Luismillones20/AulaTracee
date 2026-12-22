@@ -13,9 +13,12 @@
         <div class="eyebrow">AulaTrace · Mapa de conocimiento</div>
         <h1 id="courseTitle">Cálculo I - Demo</h1>
         <p class="subtitle">Visualiza prerrequisitos, brechas y progreso por clase.</p>
+        <p class="muted small" id="actionStatus" style="margin-top:6px; min-height:1.2em;"></p>
       </div>
       <div class="topbar-actions">
         <select id="course-select" class="course-select" aria-label="Seleccionar curso"></select>
+        <button id="btnEditCourse" class="btn secondary" title="Editar nombre del curso">Editar curso</button>
+        <button id="btnRebuildEdges" class="btn secondary" title="Recalcular relaciones entre conceptos">Recalcular relaciones</button>
         <div class="mode-pill" id="modePill">modo: —</div>
         <button id="btnRefresh" class="btn secondary">Actualizar grafo</button>
       </div>

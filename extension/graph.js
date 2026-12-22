@@ -21,6 +21,7 @@
   const apiBaseLabel = $('apiBaseLabel');
   const courseTitle = $('courseTitle');
   const courseSelect = $('course-select');
+  const actionStatus = $('actionStatus');
 
   apiBaseLabel.textContent = API_BASE;
 
@@ -339,7 +340,48 @@
     await refresh();
   }
 
+  async function handleEditCourse() {
+    const course = state.courses.find((c) => c.id === state.activeCourseId);
+    if (!course) return;
+    const input = window.prompt('Nuevo nombre del curso:', course.name || '');
+    if (input === null) return;
+    const name = String(input).trim();
+    if (!name) { actionStatus.textContent = 'El nombre del curso no puede estar vacío.'; return; }
+    $('btnEditCourse').disabled = true;
+    actionStatus.textContent = 'Renombrando curso...';
+    try {
+      const updated = await api(`/courses/${course.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name }),
+      });
+      await loadCourses();
+      updateCourseTitle();
+      actionStatus.textContent = `Curso renombrado a "${updated.name}".`;
+    } catch (e) {
+      actionStatus.textContent = `Error al renombrar curso: ${e.message}`;
+    } finally {
+      $('btnEditCourse').disabled = false;
+    }
+  }
+
+  async function handleRebuildEdges() {
+    const btn = $('btnRebuildEdges');
+    btn.disabled = true;
+    actionStatus.textContent = 'Recalculando relaciones...';
+    try {
+      const result = await api(`/courses/${state.activeCourseId}/edges/rebuild`, { method: 'POST' });
+      await refresh();
+      actionStatus.textContent = `Relaciones recalculadas: ${result.edges_created ?? 0} conexiones (${result.candidates ?? 0} candidatos · modo ${result.mode || '—'}).`;
+    } catch (e) {
+      actionStatus.textContent = `Error al recalcular relaciones: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   $('btnRefresh').addEventListener('click', refresh);
+  $('btnEditCourse').addEventListener('click', handleEditCourse);
+  $('btnRebuildEdges').addEventListener('click', handleRebuildEdges);
   courseSelect.addEventListener('change', handleCourseChange);
 
   (async function init() {

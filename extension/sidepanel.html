@@ -24,13 +24,36 @@
       </div>
       <div class="course-row">
         <select id="course-select" class="course-select" aria-label="Seleccionar curso"></select>
-        <button id="btnNewCourse" class="btn ghost small-btn" title="Crear nuevo curso">+ Nuevo curso</button>
+        <button id="btnEditCourse" class="btn ghost small-btn" title="Editar nombre del curso">Editar</button>
+        <button id="btnNewCourse" class="btn ghost small-btn" title="Crear nuevo curso">+ Nuevo</button>
+        <button id="btnRebuildEdges" class="btn ghost small-btn" title="Recalcular relaciones entre conceptos">Relaciones</button>
+        <button id="btnDeleteCourse" class="btn ghost small-btn btn-danger" title="Eliminar curso seleccionado">Eliminar</button>
       </div>
       <div class="row">
         <button id="btnIndex" class="btn primary">Indexar clase actual</button>
+        <button id="btnCapture" class="btn ghost" title="Capturar pizarra/diapositiva visible">Capturar pizarra</button>
         <button id="btnRefresh" class="btn ghost" title="Recargar grafo">↻</button>
       </div>
-      <div id="indexStatus" class="status muted">Listo para indexar la pestaña actual de YouTube.</div>
+      <div id="captureStatus" class="status muted small" style="margin-top:6px;"></div>
+
+      <div class="other-platform">
+        <div class="label" style="margin-top:10px;">Otra plataforma (Zoom, Teams, Canvas, local)</div>
+        <p class="muted small" style="margin:4px 0 8px;">Usa subtítulos HTML5, sube un .vtt/.srt, o graba audio sin subtítulos (clic derecho → "Grabar audio de esta pestaña" o atajo <code>Alt+Shift+R</code>; si usas el botón, haz clic antes en el icono de AulaTrace estando en la clase). Mismo pipeline de IA + timestamps.</p>
+        <div class="row">
+          <button id="btnDetectTracks" class="btn secondary">Detectar subtítulos de esta pestaña</button>
+        </div>
+        <div class="row" style="align-items:center; gap:8px;">
+          <button id="btnRecordAudio" class="btn secondary">Transcribir audio de esta pestaña</button>
+          <span id="recordTimer" class="muted small" style="min-width:52px;">00:00</span>
+        </div>
+        <div class="row" style="align-items:center;">
+          <input id="subtitleFile" type="file" accept=".vtt,.srt" class="file-input" />
+        </div>
+        <input id="manualTitle" type="text" class="text-input" placeholder="Título (opcional, para archivo local)" />
+        <div id="importStatus" class="status muted" style="margin-top:8px;">Sin importar subtítulos aún.</div>
+      </div>
+
+      <div id="indexStatus" class="status muted">Listo para indexar la pestaña actual (YouTube, Drive, Zoom, Canvas, Vimeo, etc.).</div>
     </section>
 
     <section class="card">
@@ -121,6 +144,7 @@
     </footer>
   </div>
   <script src="graphRenderer.js"></script>
+  <script src="transcriptParser.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>
