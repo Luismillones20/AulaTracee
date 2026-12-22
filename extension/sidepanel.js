@@ -72,6 +72,11 @@ async function storageSet(obj) {
   }
 }
 
+async function authHeaders() {
+  const token = await storageGet('aulatrace_token');
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 // ---------- Helpers ----------
 function setStatus(el, msg, type = '') {
   el.textContent = msg || '';
@@ -87,13 +92,13 @@ function fmtTime(sec) {
 
 async function api(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json' },
     ...options,
+    headers: { 'Content-Type': 'application/json', ...(await authHeaders()) },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = data.error || `HTTP ${res.status}`;
-    throw new Error(msg);
+    const msg = [data.error || `HTTP ${res.status}`, data.detail].filter(Boolean).join(': ');
+    throw Object.assign(new Error(msg), { status: res.status });
   }
   return data;
 }
@@ -353,7 +358,7 @@ async function handleRebuildEdges() {
       'success'
     );
   } catch (e) {
-    setStatus(indexStatus, `Error al recalcular relaciones: ${e.message}`, 'error');
+    setStatus(indexStatus, e.message, 'error');
   } finally {
     btn.disabled = false;
   }
@@ -405,19 +410,29 @@ async function refreshLessons() {
   }
 }
 
+// Aviso de conexión que hay que retirar cuando el grafo vuelva a cargar (sin pisar otros mensajes).
+const idleStatus = indexStatus.textContent;
+let connectionNotice = null;
+
 async function refreshGraph() {
   try {
     const data = await api(`/courses/${state.activeCourseId}/graph`);
     // Protección: solo pintar si la respuesta corresponde al curso activo
-    if (data.course_id && data.course_id !== state.activeCourseId) return;
+    if (data.course_id && data.course_id !== state.activeCourseId) return true;
     state.graph = data;
     renderGraph();
     setConnection(true);
+    if (connectionNotice && indexStatus.textContent === connectionNotice) setStatus(indexStatus, idleStatus, 'muted');
+    connectionNotice = null;
     await refreshLessons();
+    return true;
   } catch (e) {
     setConnection(false);
-    miniGraph.innerHTML = `<div class="muted small">No se pudo cargar el grafo: ${escapeHtml(e.message)}</div>`;
-    setStatus(indexStatus, `Error conectando al backend: ${e.message}`, 'error');
+    const needsToken = e.status === 401 && !(await storageGet('aulatrace_token'));
+    connectionNotice = needsToken ? 'Pega tu token para conectar' : `Error conectando al backend: ${e.message}`;
+    miniGraph.innerHTML = `<div class="muted small">${escapeHtml(needsToken ? connectionNotice : `No se pudo cargar el grafo: ${e.message}`)}</div>`;
+    setStatus(indexStatus, connectionNotice, needsToken ? 'muted' : 'error');
+    return false;
   }
 }
 
@@ -663,19 +678,6 @@ async function resolveCurrentLessonId() {
   await refreshLessons();
   if (state.lessons.length > 0) return state.lessons[0].id;
   return null;
-}
-
-async function ingestTranscriptPayload({ title, videoUrl, transcript, platform, sourceLabel = 'subtítulos', snapshotDataUrl = null }) {
-  const safeTranscript = Array.isArray(transcript) ? transcript : [];
-  if (!safeTranscript.length) throw new Error('La transcripción está vacía.');
-  const payload = {
-    title: title || 'Clase importada',
-    video_url: videoUrl || `local://subtitle/${Date.now()}`,
-    platform: platform || 'vtt_srt',
-    transcript: safeTranscript,
-  };
-  if (snapshotDataUrl) payload.snapshot_data_url = snapshotDataUrl;
-  return await ingestPayloadToActiveCourse(payload, sourceLabel);
 }
 
 async function handleCapturePizarra() {
@@ -1005,6 +1007,10 @@ async function handleRecordAudio() {
     btn.disabled = true;
     setStatus($('importStatus'), 'Preparando captura de audio de esta pestaña...', '');
     try {
+      // Avisar antes de grabar, no después de una clase entera.
+      if ((await api('/health')).mode === 'mock') {
+        throw new Error('La transcripción de audio todavía no está disponible: el modelo local aún no está integrado.');
+      }
       const ctx = await getTabAudioContext();
       const res = await chrome.runtime.sendMessage({
         type: 'START_TAB_AUDIO_CAPTURE',
@@ -1077,10 +1083,11 @@ async function handleRecordAudio() {
 
     const data = await fetch(`${API_BASE}/courses/${state.activeCourseId}/ingest-audio`, {
       method: 'POST',
+      headers: await authHeaders(),
       body: form,
     }).then(async (r) => {
       const body = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+      if (!r.ok) throw new Error([body.error || `HTTP ${r.status}`, body.detail].filter(Boolean).join(': '));
       return body;
     });
 
@@ -1117,7 +1124,24 @@ async function handleRecordAudio() {
   }
 }
 
+async function handleSaveToken() {
+  const token = $('apiToken').value.trim();
+  if (!token) return;
+  await storageSet({ aulatrace_token: token });
+  $('apiToken').value = '';
+  try {
+    await loadCourses(state.activeCourseId);
+    if (!(await refreshGraph())) throw new Error('el token se guardó, pero el grafo no cargó.');
+    setStatus($('tokenStatus'), 'Token guardado y aceptado.', 'success');
+    $('tokenCard').open = false;
+  } catch (e) {
+    await refreshGraph(); // el aviso del curso debe reflejar el fallo actual, no el de antes
+    setStatus($('tokenStatus'), `Error: ${e.message}`, 'error');
+  }
+}
+
 // ---------- Wire up ----------
+$('btnSaveToken').addEventListener('click', handleSaveToken);
 $('btnIndex').addEventListener('click', handleIndex);
 $('btnRefresh').addEventListener('click', async () => { await loadHealth(); await loadCourses(state.activeCourseId); await refreshGraph(); });
 $('btnOpenMap').addEventListener('click', () => {
@@ -1163,6 +1187,7 @@ $('subtitleFile').addEventListener('change', handleSubtitleFileChange);
     }
   } catch (_) {}
 
+  $('tokenCard').open = !(await storageGet('aulatrace_token'));
   await loadHealth();
   try {
     await loadCourses();

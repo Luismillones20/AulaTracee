@@ -17,6 +17,14 @@
       <div class="mode-pill" id="modePill">modo: —</div>
     </header>
 
+    <details class="card" id="tokenCard">
+      <summary>Conexión con tu backend</summary>
+      <label class="label" for="apiToken">Token (AULATRACE_TOKEN de backend/.env)</label>
+      <input id="apiToken" type="password" class="text-input" autocomplete="off" />
+      <div class="row"><button id="btnSaveToken" class="btn secondary">Guardar token</button></div>
+      <div id="tokenStatus" class="status muted" role="status"></div>
+    </details>
+
     <section class="card">
       <div class="card-title-row">
         <h2>Curso</h2>
@@ -38,7 +46,7 @@
 
       <div class="other-platform">
         <div class="label" style="margin-top:10px;">Otra plataforma (Zoom, Teams, Canvas, local)</div>
-        <p class="muted small" style="margin:4px 0 8px;">Usa subtítulos HTML5, sube un .vtt/.srt, o graba audio sin subtítulos (clic derecho → "Grabar audio de esta pestaña" o atajo <code>Alt+Shift+R</code>; si usas el botón, haz clic antes en el icono de AulaTrace estando en la clase). Mismo pipeline de IA + timestamps.</p>
+        <p class="muted small" style="margin:4px 0 8px;">Usa subtítulos HTML5 o sube un .vtt/.srt (necesario en YouTube). Fuera de YouTube puedes grabar audio sin subtítulos (clic derecho → "Grabar audio de esta pestaña" o atajo <code>Alt+Shift+R</code>; si usas el botón, haz clic antes en el icono de AulaTrace estando en la clase). Mismo pipeline de IA + timestamps.</p>
         <div class="row">
           <button id="btnDetectTracks" class="btn secondary">Detectar subtítulos de esta pestaña</button>
         </div>

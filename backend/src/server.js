@@ -1,10 +1,11 @@
 import express from 'express';
-import cors from 'cors';
 import dotenv from 'dotenv';
 import multer from 'multer';
 import { randomUUID } from 'crypto';
 import { query, pool } from './db.js';
-import { obtenerTranscripcionYouTube, transcribirAudioConWhisper, extraerConceptos, detectarRelaciones, evaluateAnswer, generarPregunta, evaluarTurnoAgentico, mode } from './aiService.js';
+import { security } from './security.js';
+import { llm } from './llm.js';
+import { transcribirAudioConWhisper, extraerConceptos, detectarRelaciones, evaluateAnswer, generarPregunta, evaluarTurnoAgentico, mode } from './aiService.js';
 
 dotenv.config();
 
@@ -61,7 +62,7 @@ function getQuestionState(conceptId, question) {
   return st;
 }
 
-app.use(cors());
+app.use(security({ token: process.env.AULATRACE_TOKEN, extensionOrigin: process.env.EXTENSION_ORIGIN }));
 app.use(express.json({ limit: '2mb' }));
 
 app.get('/health', (_req, res) => {
@@ -331,6 +332,10 @@ app.patch('/courses/:id', async (req, res) => {
 app.post('/courses/:id/edges/rebuild', async (req, res) => {
   const courseId = req.params.id;
   if (!isUuid(courseId)) return res.status(400).json({ error: 'course_id inválido (UUID requerido)' });
+  // Recalcular borra las aristas: sin modelo local no se toca la base de datos.
+  if (!llm.available) {
+    return res.status(503).json({ error: 'La función «Relaciones» estará disponible cuando integremos el modelo local. Tus relaciones no se han modificado.' });
+  }
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -512,6 +517,14 @@ async function runIngestPipeline(client, {
       });
     }
 
+    // Un reindexado que no encuentra nada no puede borrar lo que ya había.
+    if (forceReindex && !(aiResult.conceptos || []).length) {
+      throw new IngestHttpError(422, {
+        error: 'El reindexado no encontró conceptos con evidencia',
+        detail: 'Se conservan los conceptos y relaciones anteriores.',
+      });
+    }
+
     // forceReindex debe reemplazar, no acumular: los conceptos/chunks de la pasada anterior
     // seguían en el grafo aunque la nueva extracción ya estuviera corregida.
     if (forceReindex) {
@@ -678,17 +691,10 @@ app.post('/courses/:id/ingest', async (req, res) => {
           console.log(`[ingest] transcript PROVIDED source=provided:${platformValue} chunks=${providedChunks.length} max_sec=${transcriptMaxSec}`);
           return { chunks: providedChunks, source: `provided:${platformValue}` };
         }
-        let transcript;
-        try {
-          transcript = await obtenerTranscripcionYouTube(video_url);
-        } catch (transcriptErr) {
-          const detail = transcriptErr?.message || String(transcriptErr);
-          console.error('[ingest] Transcripción falló. NO se llamará al LLM ni se guardará mock.', { courseId, video_url, detail });
-          throw new IngestHttpError(422, { error: 'No se pudo obtener la transcripción del video', detail });
-        }
-        const chunks = Array.isArray(transcript?.chunks) ? normalizeTranscriptChunks(transcript.chunks) : [];
-        console.log(`[ingest] transcript OK source=${transcript?.source || 'youtube'} chunks=${chunks.length} max_sec=${transcript?.max_sec ?? null}`);
-        return { chunks, source: transcript?.source || 'youtube' };
+        throw new IngestHttpError(422, {
+          error: 'Falta la transcripción de la clase',
+          detail: 'AulaTrace no descarga subtítulos de YouTube ni de otras plataformas. Sube el archivo .vtt o .srt de la clase.',
+        });
       },
     });
     res.json(payload);
@@ -1250,6 +1256,6 @@ app.get('/courses/:id/lessons', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+export const server = app.listen(PORT, '127.0.0.1', () => {
   console.log(`AulaTrace backend escuchando en http://localhost:${PORT} (mode=${mode()})`);
 });

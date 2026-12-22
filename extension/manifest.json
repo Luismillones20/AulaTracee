@@ -3,10 +3,9 @@
   "name": "AulaTrace",
   "version": "1.0.0",
   "description": "Diagnóstico de brechas de aprendizaje entre clases grabadas.",
-  "permissions": ["sidePanel", "activeTab", "scripting", "tabs", "storage", "tabCapture", "offscreen", "contextMenus", "commands"],
+  "permissions": ["sidePanel", "activeTab", "scripting", "tabs", "storage", "tabCapture", "offscreen", "contextMenus"],
   "host_permissions": [
     "<all_urls>",
-    "http://localhost:3001/*",
     "http://localhost:3003/*"
   ],
   "background": {

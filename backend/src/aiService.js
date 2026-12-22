@@ -1,112 +1,13 @@
-import dotenv from 'dotenv';
-import { spawn } from 'child_process';
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
-// Gemini (dejado opcional; si pones GEMINI_API_KEY y NO pones OPENAI_API_KEY, se usa Gemini)
-// import { GoogleGenAI } from '@google/genai';
+import { llm } from './llm.js';
 
-const dotenvResult = dotenv.config();
+export const mode = () => llm.mode;
 
-// --- Selector de proveedor (cambia por .env) ---
-// Prioridad: OPENAI_API_KEY > GEMINI_API_KEY > mock
-const openaiKey = process.env.OPENAI_API_KEY;
-const openaiModel = process.env.OPENAI_MODEL || 'gpt-4o-mini';
-const openaiBaseUrl = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
-
-const geminiKey = process.env.GEMINI_API_KEY;
-const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
-
-if (dotenvResult?.error) {
-  console.warn('[aiService] dotenv no pudo cargar .env:', dotenvResult.error.message);
-} else {
-  console.log('[aiService] dotenv cargado. OPENAI_API_KEY=', openaiKey ? 'sí' : 'no', 'GEMINI_API_KEY=', geminiKey ? 'sí' : 'no');
-}
-
-// Gemini client (solo se carga si eliges Gemini y NO hay OPENAI_API_KEY)
-let ai = null;
-if (geminiKey && !openaiKey) {
-  try {
-    const mod = await import('@google/genai');
-    ai = new mod.GoogleGenAI({ apiKey: geminiKey });
-  } catch (e) {
-    console.warn('[aiService] No se pudo cargar @google/genai, fallback a mock:', e.message);
-  }
-}
-
-export function mode() {
-  if (openaiKey) return 'openai';
-  if (geminiKey && ai) return 'gemini';
-  if (geminiKey) return 'gemini-configured';
-  return 'mock';
-}
-
-// Transcripción de audio con Whisper (OpenAI whisper-1; opcionalmente Groq whisper-large-v3-turbo).
-// Sin mock: si no hay proveedor o la API falla, lanza error para no inventar transcripción.
-export async function transcribirAudioConWhisper(buffer, filename = 'audio.webm', mimeType = 'audio/webm') {
+// Sin modelo local no se transcribe: nunca se inventa texto.
+export async function transcribirAudioConWhisper(buffer, filename, mimeType) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     throw new Error('El archivo de audio está vacío.');
   }
-
-  const groqKey = process.env.GROQ_API_KEY;
-  const useGroq = !openaiKey && !!groqKey;
-  const apiKey = useGroq ? groqKey : openaiKey;
-  if (!apiKey) {
-    throw new Error('No hay proveedor de transcripción configurado (OPENAI_API_KEY o GROQ_API_KEY).');
-  }
-
-  const endpoint = useGroq
-    ? (process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1') + '/audio/transcriptions'
-    : `${openaiBaseUrl}/audio/transcriptions`;
-  const model = useGroq
-    ? (process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo')
-    : (process.env.OPENAI_WHISPER_MODEL || 'whisper-1');
-
-  const form = new FormData();
-  const safeName = String(filename || 'audio.webm').split(/[\\/]/).pop() || 'audio.webm';
-  form.append('file', new Blob([buffer], { type: mimeType || 'audio/webm' }), safeName);
-  form.append('model', model);
-  form.append('response_format', 'verbose_json');
-  form.append('timestamp_granularities[]', 'segment');
-  if (!useGroq) form.append('language', process.env.WHISPER_LANGUAGE || 'es');
-
-  console.log(`[whisper] transcribiendo ${buffer.length} bytes (${safeName}, model=${model})`);
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${apiKey}` },
-    body: form,
-  });
-
-  const text = await res.text();
-  let json = null;
-  try { json = JSON.parse(text); } catch { /* respuesta no JSON */ }
-  if (!res.ok) {
-    const detail = json?.error?.message || text?.slice(0, 400) || `HTTP ${res.status}`;
-    throw new Error(`Whisper (${model}) falló: ${detail}`);
-  }
-
-  const rawSegments = Array.isArray(json?.segments) ? json.segments : [];
-  const segments = rawSegments
-    .map((s) => {
-      const start = Number(s?.start);
-      const end = Number(s?.end);
-      const content = String(s?.text || '').replace(/\s+/g, ' ').trim();
-      if (!Number.isFinite(start) || start < 0 || !content) return null;
-      return {
-        start_sec: Math.floor(start),
-        end_sec: Number.isFinite(end) ? Math.max(Math.floor(start), Math.ceil(end)) : Math.floor(start) + 2,
-        content,
-      };
-    })
-    .filter(Boolean);
-
-  return {
-    segments,
-    language: json?.language || null,
-    duration: Number(json?.duration) || null,
-    model,
-    provider: useGroq ? 'groq' : 'openai',
-  };
+  return llm.transcribe(buffer, filename, mimeType);
 }
 
 function normalize(text = '') {
@@ -142,317 +43,68 @@ function tokenize(text = '') {
   return normalizeForMatch(text).split(' ').filter((w) => w.length > 2);
 }
 
-function quoteMatchesContent(exactQuote = '', content = '') {
-  const q = normalizeForMatch(exactQuote);
-  const c = normalizeForMatch(content);
-  if (!q || !c) return false;
-  if (c.includes(q)) return true;
-  // fallback: primeras 5-6 palabras clave
-  const words = tokenize(exactQuote).slice(0, 6);
-  if (words.length === 0) return false;
-  let hits = 0;
-  for (const w of words) if (c.includes(w)) hits++;
-  return hits >= Math.min(4, words.length);
-}
+// ---------------------------------------------------------------------------
+// Validación literal de evidencias: la cita debe estar, palabra por palabra, en
+// los fragmentos citados. Solo se ignoran mayúsculas, tildes, espacios y la
+// puntuación de la frase. Los símbolos se conservan: "x > 0" no es "x < 0".
+// ---------------------------------------------------------------------------
+const MIN_QUOTE_WORDS = 4;
 
-function findChunkByQuote(exactQuote = '', chunks = []) {
-  const qWords = tokenize(exactQuote).slice(0, 8);
-  let best = null;
-  let bestScore = 0;
-  for (const chunk of chunks) {
-    const c = normalizeForMatch(chunk.content || '');
-    if (!c) continue;
-    const qNorm = normalizeForMatch(exactQuote);
-    if (qNorm && c.includes(qNorm)) return { chunk, score: 999 };
-    let score = 0;
-    for (const w of qWords) if (c.includes(w)) score++;
-    if (score > bestScore) { bestScore = score; best = chunk; }
-  }
-  // Coincidencia difusa por palabras clave antes de descartar (evita perder nodos válidos)
-  const minScore = qWords.length <= 3 ? 2 : 3;
-  if (best && bestScore >= minScore) return { chunk: best, score: bestScore };
-  return null;
-}
+const wordKey = (word) => word
+  .toLowerCase()
+  .normalize('NFD')
+  .replace(/(\p{L})[\u0300-\u0302\u0308]/gu, '$1') // tildes y diéresis; la ñ y "≠" se conservan
+  .normalize('NFC')
+  .replace(/^[¿¡"“”«»'‘’]+|[.,;:?…"“”«»’]+$/g, '');
 
-function findCueByQuote(exactQuote = '', chunk = {}) {
-  const items = Array.isArray(chunk.items) ? chunk.items : [];
-  if (items.length === 0) return null;
-  const qNorm = normalizeForMatch(exactQuote);
-  const qWords = tokenize(exactQuote).slice(0, 10);
-  let best = null;
-  let bestScore = 0;
+const toWords = (text) => String(text || '')
+  .split(/\s+/)
+  .map((raw) => ({ raw, key: wordKey(raw) }))
+  .filter((w) => w.key);
 
-  for (const item of items) {
-    const text = String(item.text || '').trim();
-    const tNorm = normalizeForMatch(text);
-    if (!tNorm) continue;
-    if (qNorm && tNorm.includes(qNorm)) {
-      return { item, score: 1000, mode: 'exact' };
-    }
-    // también probar si la cita contiene al cue (citas largas)
-    if (qNorm && qNorm.includes(tNorm) && tNorm.length >= 12) {
-      return { item, score: 900, mode: 'contains-cue' };
-    }
-    let score = 0;
-    for (const w of qWords) if (tNorm.includes(w)) score++;
-    // pequeña preferencia por cues más cercanos al centro semántico (no necesario)
-    if (score > bestScore) { bestScore = score; best = item; }
-  }
-
-  const minScore = qWords.length <= 3 ? 2 : Math.min(4, qWords.length);
-  if (best && bestScore >= minScore) return { item: best, score: bestScore, mode: 'fuzzy' };
-  return null;
-}
-
-function flattenChunkItems(chunks = []) {
-  const out = [];
-  for (const chunk of chunks) {
-    const items = Array.isArray(chunk.items) ? chunk.items : [];
-    const cid = String(chunk.id ?? chunk.chunk_id ?? '');
-    for (const item of items) {
-      const text = String(item.text || '').replace(/\s+/g, ' ').trim();
-      if (!text) continue;
-      out.push({
-        start_sec: Math.max(0, parseInt(item.start_sec ?? item.start ?? 0, 10)),
-        end_sec: Math.max(0, parseInt(item.end_sec ?? item.end ?? 0, 10)),
-        text,
-        chunk_id: cid,
-      });
-    }
-  }
-  // stable sort by time/chunk
-  out.sort((a, b) => a.start_sec - b.start_sec || String(a.chunk_id).localeCompare(String(b.chunk_id)));
-  return out;
-}
-
-function findFineTimestamp(exactQuote = '', chunks = [], preferredChunk = null) {
-  const qNorm = normalizeForMatch(exactQuote);
-  const qWords = tokenize(exactQuote).slice(0, 10);
-  const fallbackSec = Math.max(0, parseInt(preferredChunk?.start_sec ?? preferredChunk?.startSec ?? 0, 10));
-  const items = flattenChunkItems(chunks);
-  if (items.length === 0) return { timestamp_sec: fallbackSec, match: 'chunk-start' };
-
-  const ordered = [];
-  if (preferredChunk) {
-    const prefId = String(preferredChunk.id ?? preferredChunk.chunk_id ?? '');
-    const prefItems = items.filter((it) => it.chunk_id === prefId);
-    ordered.push(...prefItems, ...items.filter((it) => it.chunk_id !== prefId));
-  } else {
-    ordered.push(...items);
-  }
-
-  // 1) Buscar cita exacta en cues individuales y en ventanas de 2-3 cues (citas que cruzan saltos de línea).
-  for (const winSize of [1, 2, 3]) {
-    for (let i = 0; i < ordered.length; i++) {
-      const window = ordered.slice(i, i + winSize);
-      const joined = window.map((x) => x.text).join(' ');
-      const jNorm = normalizeForMatch(joined);
-      if (!jNorm) continue;
-      if ((qNorm && jNorm.includes(qNorm)) || (qNorm && qNorm.includes(jNorm) && jNorm.length >= 12)) {
-        const sec = Math.max(0, parseInt(window[0].start_sec ?? 0, 10));
-        console.log(`[timestamp] fine exact match window=${winSize} start_sec=${sec}`);
-        return { timestamp_sec: sec, match: `cue-exact-window-${winSize}` };
-      }
-    }
-  }
-
-  // 2) Mejor coincidencia por palabras en cues individuales
-  let best = null;
-  let bestScore = 0;
-  for (const item of ordered) {
-    const tNorm = normalizeForMatch(item.text);
-    let score = 0;
-    for (const w of qWords) if (tNorm.includes(w)) score++;
-    if (score > bestScore) { bestScore = score; best = item; }
-  }
-  const minScore = qWords.length <= 3 ? 2 : Math.min(4, qWords.length);
-  if (best && bestScore >= minScore) {
-    const sec = Math.max(0, parseInt(best.start_sec ?? 0, 10));
-    console.log(`[timestamp] fine fuzzy match start_sec=${sec} score=${bestScore}`);
-    return { timestamp_sec: sec, match: 'cue-fuzzy' };
-  }
-
-  return { timestamp_sec: fallbackSec, match: 'chunk-start' };
-}
-
-function resolveTimestampWithinChunk(exactQuote = '', chunk = {}, allChunks = []) {
-  const chunkStart = Math.max(0, parseInt(chunk.start_sec ?? chunk.startSec ?? 0, 10));
-  const preferred = findFineTimestamp(exactQuote, allChunks.length ? allChunks : [chunk], chunk);
-  if (preferred.timestamp_sec !== chunkStart || preferred.match !== 'chunk-start') return preferred;
-  // legacy fallback: match dentro del chunk sin items
-  const cueMatch = findCueByQuote(exactQuote, chunk);
-  if (cueMatch?.item) {
-    const sec = Math.max(0, parseInt(cueMatch.item.start_sec ?? cueMatch.item.start ?? chunkStart, 10));
-    return { timestamp_sec: sec, match: cueMatch.mode };
-  }
-  return { timestamp_sec: chunkStart, match: 'chunk-start' };
+// Palabras originales de un fragmento, cada una con el segundo de su subtítulo.
+function chunkWords(chunk, chunkId) {
+  const tag = (text, sec) => toWords(text).map((w) => ({ ...w, sec: Math.max(0, Math.floor(Number(sec) || 0)), chunkId }));
+  const whole = tag(chunk.content ?? chunk.text, chunk.start_sec);
+  const fine = (Array.isArray(chunk.items) ? chunk.items : []).flatMap((it) => tag(it.text, it.start_sec));
+  // Los subtítulos finos solo valen si son exactamente el texto del fragmento.
+  return fine.map((w) => w.key).join(' ') === whole.map((w) => w.key).join(' ') ? fine : whole;
 }
 
 /**
- * Resuelve timestamp determinísticamente usando chunks reales.
- * - Respeta chunk_id del LLM solo si la cita existe en ese chunk.
- * - Si no, busca la cita en todos los chunks y corrige chunk_id/timestamp.
- * - Dentro del chunk, alinea al CUE/subtítulo real de la cita (no al inicio del bloque).
- * - Si no existe en ningún chunk, descarta (retorna null).
+ * Valida la cita contra los fragmentos citados (chunk_id o chunk_ids consecutivos).
+ * La cita y el timestamp devueltos salen de la transcripción, nunca del modelo.
+ * Devuelve null si la cita no se puede localizar ahí.
  */
 export function resolverYValidarTimestamp(conceptoLLM = {}, chunks = []) {
   const name = String(conceptoLLM.name || conceptoLLM.nombre || 'Concepto');
-  const exactQuote = String(conceptoLLM.exact_quote || conceptoLLM.cita_audio || '').trim();
-  const visualOcr = String(conceptoLLM.visual_ocr || conceptoLLM.contenido_visual || '').trim() || null;
-  const requestedChunkId = conceptoLLM.chunk_id != null ? String(conceptoLLM.chunk_id) : null;
-
-  const byId = new Map();
-  chunks.forEach((ch, i) => {
-    const id = String(ch.id ?? ch.chunk_id ?? `C${i}`);
-    byId.set(id, { ...ch, _normId: id, _index: i });
-  });
-
-  // 1) Intentar chunk_id propuesto por LLM
-  if (requestedChunkId && byId.has(requestedChunkId)) {
-    const chunk = byId.get(requestedChunkId);
-    if (quoteMatchesContent(exactQuote, chunk.content || '')) {
-      const { timestamp_sec, match } = resolveTimestampWithinChunk(exactQuote, chunk, chunks);
-      console.log(`[timestamp] "${name}" -> chunk=${requestedChunkId} start_sec=${timestamp_sec} matched=${match}`);
-      return {
-        name, chunk_id: requestedChunkId, exact_quote: exactQuote, visual_ocr: visualOcr,
-        timestamp_sec, evidence_type: conceptoLLM.evidence_type || null,
-      };
-    }
-  }
-
-  // 2) Buscar en todos los chunks
-  const found = findChunkByQuote(exactQuote, chunks);
-  if (found && found.chunk) {
-    const chunk = found.chunk;
-    const cid = String(chunk._normId ?? chunk.id ?? chunk.chunk_id ?? 'C?');
-    const { timestamp_sec, match } = resolveTimestampWithinChunk(exactQuote, chunk, chunks);
-    console.log(`[timestamp] "${name}" -> chunk=${cid} start_sec=${timestamp_sec} matched=search/${match}`);
-    return {
-      name, chunk_id: cid, exact_quote: exactQuote, visual_ocr: visualOcr,
-      timestamp_sec, evidence_type: conceptoLLM.evidence_type || null,
-    };
-  }
-
-  // 3) No existe evidencia literal en la transcripción: descartar
-  console.warn(`[timestamp] "${name}" -> DESCARTADO (cita no encontrada en transcripción). quote="${exactQuote.slice(0, 80)}"`);
-  return null;
-}
-
-function mockChunksForLesson({ title = '', lessonOrder = 1 }) {
-  if (lessonOrder === 1 || /derivad/i.test(title)) {
-    return [
-      { id: 'C0', start_sec: 0, end_sec: 60, content: 'Hola, bienvenidos a la clase. Hoy vamos a ver derivadas y algunos ejemplos.' },
-      { id: 'C1', start_sec: 90, end_sec: 130, content: 'Para calcular la pendiente exacta usamos el límite cuando el incremento h se acerca a cero. Este es el cociente incremental.' },
-      { id: 'C2', start_sec: 160, end_sec: 200, content: 'La derivada en un punto es la pendiente de la recta tangente a la curva en ese punto. Geométricamente la vemos en la gráfica.' },
-    ];
-  }
-  if (lessonOrder === 2 || /cadena/i.test(title)) {
-    return [
-      { id: 'C0', start_sec: 0, end_sec: 40, content: 'Bienvenidos, en esta clase continuamos con derivadas.' },
-      { id: 'C1', start_sec: 400, end_sec: 450, content: 'La regla de la cadena dice que la derivada de una función compuesta es la derivada de la función externa por la derivada de la interna.' },
-    ];
-  }
-  const base = Math.max(30, (lessonOrder || 1) * 60);
-  return [
-    { id: 'C0', start_sec: 0, end_sec: 20, content: `Introducción breve de la lección ${lessonOrder}.` },
-    { id: 'C1', start_sec: base, end_sec: base + 40, content: `Idea principal explicada en la lección ${lessonOrder}. Aquí se desarrolla el concepto clave.` },
-  ];
-}
-
-function mockConceptsForLesson({ title = '', lessonOrder = 1, video_url = '' }) {
-  // Mock determinista: devuelve CHUNKS + conceptos referenciando chunk_id (sin timestamp_sec).
-  const chunks = mockChunksForLesson({ title, lessonOrder });
-  if (lessonOrder === 1 || /derivad/i.test(title)) {
-    return {
-      resumen: 'Introducción a la derivada como pendiente de la recta tangente y su definición por límite.',
-      chunks,
-      conceptos: [
-        {
-          name: 'Derivada como pendiente',
-          chunk_id: 'C2',
-          exact_quote: 'La derivada en un punto es la pendiente de la recta tangente a la curva en ese punto.',
-          visual_ocr: "f'(x) = lim(h->0) [f(x+h)-f(x)]/h  |  pendiente de la tangente",
-        },
-        {
-          name: 'Límite del cociente incremental',
-          chunk_id: 'C1',
-          exact_quote: 'Para calcular la pendiente exacta usamos el límite cuando el incremento h se acerca a cero.',
-          visual_ocr: 'h -> 0  =>  pendiente secante -> pendiente tangente',
-        },
-      ],
-    };
-  }
-  if (lessonOrder === 2 || /cadena/i.test(title)) {
-    return {
-      resumen: 'Aplicación de la regla de la cadena para derivar funciones compuestas.',
-      chunks,
-      conceptos: [
-        {
-          name: 'Regla de la cadena',
-          chunk_id: 'C1',
-          exact_quote: 'La regla de la cadena dice que la derivada de una función compuesta es la derivada de la función externa por la derivada de la interna.',
-          visual_ocr: "d/dx f(g(x)) = f'(g(x)) * g'(x)",
-        },
-      ],
-    };
-  }
-  const base = Math.max(30, (lessonOrder || 1) * 60);
-  // Generar varios conceptos distribuidos (evita 1 solo nodo genérico)
-  const distributed = [0, 1, 2, 3, 4].map((i) => {
-    const sec = base + i * 120;
-    const id = `C${i + 1}`;
-    return {
-      chunk: { id, start_sec: sec, end_sec: sec + 45, content: `Concepto ${i + 1} de la lección ${lessonOrder}: desarrollo del tema en el minuto ${Math.floor(sec / 60)}.` },
-      concept: {
-        name: `Concepto ${i + 1} - Lección ${lessonOrder}`,
-        chunk_id: id,
-        exact_quote: `Concepto ${i + 1} de la lección ${lessonOrder}: desarrollo del tema en el minuto ${Math.floor(sec / 60)}.`,
-        visual_ocr: `Pizarra/diapositiva del concepto ${i + 1} (lección ${lessonOrder})`,
-      },
-    };
-  });
-  return {
-    resumen: `Resumen mock de la lección ${lessonOrder}: ${title || video_url}`,
-    chunks: [
-      { id: 'C0', start_sec: 0, end_sec: 20, content: `Introducción breve de la lección ${lessonOrder}.` },
-      ...distributed.map((d) => d.chunk),
-    ],
-    conceptos: distributed.map((d) => d.concept),
+  const quote = String(conceptoLLM.exact_quote || conceptoLLM.cita_audio || '');
+  const reject = (reason) => {
+    console.warn(`[evidencia] "${name}" -> DESCARTADO (${reason}). quote="${quote.slice(0, 80)}"`);
+    return null;
   };
-}
 
-async function callOpenAIJSON({ system, user }) {
-  const res = await fetch(`${openaiBaseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${openaiKey}`,
-    },
-    body: JSON.stringify({
-      model: openaiModel,
-      temperature: 0.2,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: user },
-      ],
-    }),
-  });
+  const ids = chunks.map((ch, i) => String(ch.id ?? ch.chunk_id ?? `C${i}`));
+  const cited = [...new Set([].concat(conceptoLLM.chunk_ids ?? conceptoLLM.chunk_id ?? []).map(String))];
+  const positions = cited.map((id) => ids.indexOf(id)).sort((a, b) => a - b);
+  if (!positions.length || positions[0] < 0) return reject('no cita fragmentos existentes');
+  if (positions.at(-1) - positions[0] !== positions.length - 1) return reject('los fragmentos citados no son consecutivos');
 
-  const raw = await res.text();
-  let data;
-  try { data = JSON.parse(raw); } catch { data = { _raw: raw }; }
-  if (!res.ok) {
-    const msg = data?.error?.message || data?._raw || `HTTP ${res.status}`;
-    throw new Error(`OpenAI error ${res.status}: ${msg}`);
-  }
-  const content = data?.choices?.[0]?.message?.content || '{}';
-  try {
-    return JSON.parse(content);
-  } catch {
-    const match = content.match(/\{[\s\S]*\}/);
-    return match ? JSON.parse(match[0]) : {};
-  }
+  const needle = toWords(quote).map((w) => w.key);
+  if (needle.length < MIN_QUOTE_WORDS) return reject(`cita de menos de ${MIN_QUOTE_WORDS} palabras`);
+
+  const source = positions.flatMap((p) => chunkWords(chunks[p], ids[p]));
+  const at = source.findIndex((_, i) => needle.every((key, j) => source[i + j]?.key === key));
+  if (at < 0) return reject('la cita no aparece literal en los fragmentos citados');
+
+  return {
+    name,
+    chunk_id: source[at].chunkId,
+    exact_quote: source.slice(at, at + needle.length).map((w) => w.raw).join(' '),
+    visual_ocr: null, // no se analiza imagen: no hay nada que describir
+    timestamp_sec: source[at].sec,
+    evidence_type: conceptoLLM.evidence_type || null,
+  };
 }
 
 function formatChunksForPrompt(chunks = []) {
@@ -463,275 +115,6 @@ function formatChunksForPrompt(chunks = []) {
     const content = String(ch.content || '').replace(/\s+/g, ' ').trim();
     return `[${id}] (${start}-${end}s) ${content}`;
   }).join('\n');
-}
-
-export function extractYouTubeVideoId(input = '') {
-  const raw = String(input || '').trim();
-  if (!raw) return null;
-  try {
-    const u = new URL(raw);
-    if (u.hostname.includes('youtu.be')) return u.pathname.replace('/', '') || null;
-    const v = u.searchParams.get('v');
-    if (v) return v;
-    const m = u.pathname.match(/\/(embed|shorts)\/([^/?]+)/);
-    if (m) return m[2];
-  } catch {
-    // maybe it's already an ID
-  }
-  if (/^[a-zA-Z0-9_-]{6,}$/.test(raw)) return raw;
-  return null;
-}
-
-function parseVttToItems(vttText = '') {
-  const lines = String(vttText).replace(/\r/g, '').split('\n');
-  const items = [];
-  let i = 0;
-  const toSec = (ts) => {
-    const m = ts.trim().match(/(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})/);
-    if (!m) return 0;
-    const h = parseInt(m[1] || '0', 10);
-    const min = parseInt(m[2] || '0', 10);
-    const s = parseInt(m[3] || '0', 10);
-    return h * 3600 + min * 60 + s;
-  };
-  while (i < lines.length) {
-    const line = lines[i].trim();
-    if (line.includes('-->')) {
-      const [a, b] = line.split('-->').map((x) => x.trim().split(' ')[0]);
-      const start = toSec(a);
-      const end = toSec(b);
-      i++;
-      const textLines = [];
-      while (i < lines.length && lines[i].trim() !== '') {
-        const t = lines[i].trim();
-        if (!/^WEBVTT/.test(t) && !/^Kind:/.test(t) && !/^Language:/.test(t) && !/^\d+$/.test(t)) {
-          textLines.push(t.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&#39;/g, "'"));
-        }
-        i++;
-      }
-      const text = textLines.join(' ').replace(/\s+/g, ' ').trim();
-      if (text) items.push({ start_sec: start, end_sec: end || start, text });
-    } else {
-      i++;
-    }
-  }
-  return items;
-}
-
-async function fetchTranscriptWithYtDlp(videoUrl) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aulatrace-yt-'));
-  const outTpl = path.join(tmpDir, 'sub');
-  const args = [
-    '--skip-download',
-    '--write-auto-sub',
-    '--write-sub',
-    '--sub-lang', 'es,es-419,es-ES,en,en-US,es.*,en.*',
-    '--sub-format', 'vtt',
-    '-o', outTpl,
-    videoUrl,
-  ];
-  return await new Promise((resolve, reject) => {
-    const p = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    p.stdout.on('data', (d) => { stdout += d.toString(); });
-    p.stderr.on('data', (d) => { stderr += d.toString(); });
-    p.on('error', (err) => {
-      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-      reject(new Error(`yt-dlp no disponible: ${err.message}`));
-    });
-    p.on('close', (code) => {
-      try {
-        const files = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.vtt'));
-        if (code !== 0 && files.length === 0) {
-          throw new Error(`yt-dlp exit ${code}: ${(stderr || stdout).slice(-400)}`);
-        }
-        if (files.length === 0) {
-          throw new Error(`yt-dlp no generó subtítulos. stderr=${(stderr || stdout).slice(-400)}`);
-        }
-        // preferir es manual, luego es auto, luego en
-        const score = (name) => {
-          const n = name.toLowerCase();
-          let s = 0;
-          if (n.includes('.es')) s += 100;
-          if (n.includes('es-419') || n.includes('es-es')) s += 20;
-          if (n.includes('.en')) s += 40;
-          if (n.includes('auto')) s -= 10;
-          return -s;
-        };
-        files.sort((a, b) => score(a) - score(b));
-        const vtt = fs.readFileSync(path.join(tmpDir, files[0]), 'utf-8');
-        const items = parseVttToItems(vtt);
-        resolve({ items, stderr, stdout, file: files[0] });
-      } catch (e) {
-        reject(e);
-      } finally {
-        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-      }
-    });
-  });
-}
-
-function chunkTranscriptItems(items = [], { targetChunkSec = 25 } = {}) {
-  const cleaned = (items || [])
-    .map((it) => {
-      // youtube-transcript devuelve offset/duration en MILISEGUNDOS.
-      // yt-dlp/VTT ya lo normalizamos a segundos antes de llegar aquí.
-      let start = Number(it.start_sec ?? it.offset ?? 0);
-      let dur = Number(it.duration ?? 0);
-      let end = Number(it.end_sec ?? (start + dur));
-      const hasExplicitSec = it.start_sec != null || it.end_sec != null;
-      const hasYoutubeTranscriptShape = it.offset != null || it.duration != null;
-      const looksMs = !hasExplicitSec && hasYoutubeTranscriptShape; // youtube-transcript usa ms (offset/duration)
-      if (looksMs) {
-        start = start / 1000;
-        end = end / 1000;
-        dur = dur / 1000;
-      }
-      const text = String(it.text || '').replace(/\s+/g, ' ').trim();
-      const startInt = Math.max(0, Math.floor(start));
-      const endInt = Math.max(0, Math.floor(end));
-      return {
-        start_sec: startInt,
-        end_sec: Math.max(startInt, endInt, startInt + Math.ceil(dur) - 1),
-        text,
-      };
-    })
-    .filter((it) => it.text);
-
-  if (cleaned.length === 0) return [];
-
-  const chunks = [];
-  let buf = [];
-  let bufItems = [];
-  let chunkStart = cleaned[0].start_sec;
-  let chunkEnd = cleaned[0].end_sec || cleaned[0].start_sec;
-  const flush = () => {
-    if (!buf.length) return;
-    const content = buf.join(' ').replace(/\s+/g, ' ').trim();
-    if (content) {
-      chunks.push({
-        id: `C${chunks.length}`,
-        start_sec: chunkStart,
-        end_sec: Math.max(chunkStart, chunkEnd),
-        content,
-        items: bufItems.map((x) => ({ ...x })), // cues reales para alinear timestamp fino
-      });
-    }
-    buf = [];
-    bufItems = [];
-  };
-
-  for (const it of cleaned) {
-    if (buf.length === 0) chunkStart = it.start_sec;
-    buf.push(it.text);
-    bufItems.push({ start_sec: it.start_sec, end_sec: it.end_sec, text: it.text });
-    chunkEnd = Math.max(chunkEnd, it.end_sec || it.start_sec);
-    const duration = chunkEnd - chunkStart;
-    const lastPunct = /[.!?]$/.test(it.text);
-    if (duration >= targetChunkSec && (lastPunct || duration >= targetChunkSec + 10)) {
-      flush();
-    }
-  }
-  flush();
-  return chunks;
-}
-
-function detectScriptProfile(text = '') {
-  const s = String(text || '');
-  const counts = { latin: 0, arabic: 0, cyrillic: 0, devanagari: 0, other: 0, letters: 0 };
-  for (const ch of s) {
-    const cp = ch.codePointAt(0);
-    if (!cp) continue;
-    const isLetter = /\p{L}/u.test(ch);
-    if (!isLetter) continue;
-    counts.letters++;
-    if ((cp >= 0x0041 && cp <= 0x024F) || (cp >= 0x1E00 && cp <= 0x1EFF)) counts.latin++;
-    else if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) || (cp >= 0x08A0 && cp <= 0x08FF)) counts.arabic++;
-    else if ((cp >= 0x0400 && cp <= 0x04FF)) counts.cyrillic++;
-    else if ((cp >= 0x0900 && cp <= 0x097F)) counts.devanagari++;
-    else counts.other++;
-  }
-  const total = Math.max(1, counts.letters);
-  const ratios = Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, k === 'letters' ? v : v / total]));
-  const dominant = Object.entries(ratios)
-    .filter(([k]) => k !== 'letters')
-    .sort((a, b) => b[1] - a[1])[0]?.[0] || 'other';
-  return { counts, ratios, dominant };
-}
-
-function isTranscriptLanguageAcceptable(text = '', { preferredLangs = ['es', 'en'] } = {}) {
-  const profile = detectScriptProfile(text);
-  const prefersLatin = preferredLangs.some((l) => String(l).toLowerCase().startsWith('es') || String(l).toLowerCase().startsWith('en') || String(l).toLowerCase().startsWith('pt') || String(l).toLowerCase().startsWith('fr'));
-  const nonLatinStrong = profile.ratios.arabic >= 0.25 || profile.ratios.cyrillic >= 0.25 || profile.ratios.devanagari >= 0.25;
-  if (prefersLatin && profile.ratios.latin < 0.45 && nonLatinStrong) {
-    return { ok: false, reason: `script dominante no latino (${profile.dominant}) para preferred=${preferredLangs.join(',')}`, profile };
-  }
-  return { ok: true, reason: 'ok', profile };
-}
-
-export async function obtenerTranscripcionYouTube(videoUrl, { preferredLangs = ['es', 'es-419', 'es-ES', 'en'] } = {}) {
-  const videoId = extractYouTubeVideoId(videoUrl);
-  if (!videoId) {
-    const msg = `URL de YouTube inválida (no se pudo extraer videoId): ${videoUrl}`;
-    console.error('[transcript] ' + msg);
-    throw new Error(msg);
-  }
-
-  const errors = [];
-  const attempts = [...preferredLangs.map((lang) => ({ kind: 'lang', lang })), { kind: 'auto' }];
-
-  for (const attempt of attempts) {
-    const label = attempt.kind === 'auto' ? 'auto' : `lang=${attempt.lang}`;
-    try {
-      const mod = await import('youtube-transcript');
-      const YoutubeTranscript = mod.YoutubeTranscript || mod.default?.YoutubeTranscript || mod.default;
-      if (!YoutubeTranscript?.fetchTranscript) throw new Error('youtube-transcript no expone fetchTranscript()');
-      console.log(`[transcript] Intentando youtube-transcript (${label}) videoId=${videoId}`);
-      const items = attempt.kind === 'auto'
-        ? await YoutubeTranscript.fetchTranscript(videoId)
-        : await YoutubeTranscript.fetchTranscript(videoId, { lang: attempt.lang });
-      const chunks = chunkTranscriptItems(items);
-      if (!chunks.length) throw new Error(`youtube-transcript(${label}) devolvió 0 items/chunks`);
-      const fullText = chunks.map((c) => c.content).join(' ');
-      const langCheck = isTranscriptLanguageAcceptable(fullText, { preferredLangs });
-      if (!langCheck.ok) {
-        const msg = `pista rechazada por idioma/script: ${langCheck.reason}. sample="${fullText.slice(0, 120).replace(/\s+/g, ' ')}"`;
-        errors.push(`${label}: ${msg}`);
-        console.warn(`[transcript] ${label} ${msg}`);
-        continue;
-      }
-      const maxSec = Math.max(...chunks.map((c) => c.end_sec || c.start_sec || 0));
-      console.log(`[transcript] OK items=${items.length} max_sec=${maxSec} sample="${fullText.slice(0, 200).replace(/\s+/g, ' ')}"`);
-      console.log(`[transcript] source=youtube-transcript(${label}) videoId=${videoId} chunks=${chunks.length} script=${langCheck.profile.dominant}`);
-      return { source: `youtube-transcript:${label}`, videoId, chunks, max_sec: maxSec, sample: fullText.slice(0, 200), lang: attempt.lang || 'auto' };
-    } catch (err) {
-      const msg = err?.message || String(err);
-      errors.push(`${label}: ${msg}`);
-      console.warn(`[transcript] youtube-transcript ${label} falló:`, msg);
-    }
-  }
-
-  // 3) fallback yt-dlp (subtítulos auto/manual)
-  try {
-    console.log(`[transcript] Intentando yt-dlp fallback videoId=${videoId}`);
-    const r = await fetchTranscriptWithYtDlp(videoUrl);
-    const chunks = chunkTranscriptItems(r.items);
-    if (!chunks.length) throw new Error('yt-dlp obtuvo subtítulos pero no se pudieron parsear en chunks');
-    const fullText = chunks.map((c) => c.content).join(' ');
-    const maxSec = Math.max(...chunks.map((c) => c.end_sec || c.start_sec || 0));
-    console.log(`[transcript] OK items=${r.items.length} max_sec=${maxSec} sample="${fullText.slice(0, 200).replace(/\s+/g, ' ')}"`);
-    console.log(`[transcript] source=yt-dlp videoId=${videoId} chunks=${chunks.length} file=${r.file}`);
-    return { source: `yt-dlp:${r.file}`, videoId, chunks, max_sec: maxSec, sample: fullText.slice(0, 200) };
-  } catch (err) {
-    const msg = err?.message || String(err);
-    errors.push(`yt-dlp: ${msg}`);
-    console.error('[transcript] yt-dlp fallback falló:', msg);
-  }
-
-  const detail = `No se pudo obtener transcripción para ${videoUrl} (videoId=${videoId}). Intentos: ${errors.join(' | ')}`;
-  console.error('[transcript] ERROR FINAL:', detail);
-  throw new Error(detail);
 }
 
 const EVIDENCE_TYPES = new Set(['definition', 'demonstration', 'example', 'result', 'announcement']);
@@ -752,37 +135,10 @@ function normalizeConceptOutput(raw = {}) {
   return {
     name: String(raw.name || raw.nombre || 'Concepto').trim(),
     chunk_id: raw.chunk_id != null ? String(raw.chunk_id) : (raw.chunkId != null ? String(raw.chunkId) : null),
+    chunk_ids: Array.isArray(raw.chunk_ids) && raw.chunk_ids.length ? raw.chunk_ids.map(String) : undefined,
     exact_quote: String(raw.exact_quote || raw.cita_audio || raw.quote || '').trim(),
-    visual_ocr: (raw.visual_ocr || raw.contenido_visual || raw.visual || '') ? String(raw.visual_ocr || raw.contenido_visual || raw.visual).trim() : null,
     evidence_type: EVIDENCE_TYPES.has(evidenceType) ? evidenceType : null,
   };
-}
-
-function resolveConceptsDeterministically(conceptos = [], chunks = [], { strict = true } = {}) {
-  const resolved = [];
-  for (const c of conceptos) {
-    const r = resolverYValidarTimestamp(c, chunks);
-    if (r) {
-      resolved.push(r);
-    } else if (!strict) {
-      // Fallback lenient (solo cuando NO hay transcripción real): conserva timestamp provisto si existe.
-      const ts = Math.max(0, parseInt(c.timestamp_sec ?? 0, 10));
-      const name = String(c.name || c.nombre || 'Concepto');
-      const exactQuote = String(c.exact_quote || c.cita_audio || '').trim();
-      if (exactQuote || ts > 0) {
-        console.warn(`[timestamp] "${name}" -> fallback lenient start_sec=${ts} (sin match literal en chunks)`);
-        resolved.push({
-          name,
-          chunk_id: c.chunk_id != null ? String(c.chunk_id) : null,
-          exact_quote: exactQuote,
-          visual_ocr: (c.visual_ocr || c.contenido_visual || null) ? String(c.visual_ocr || c.contenido_visual) : null,
-          timestamp_sec: ts,
-          evidence_type: c.evidence_type || null,
-        });
-      }
-    }
-  }
-  return resolved;
 }
 
 // ---------------------------------------------------------------------------
@@ -918,6 +274,7 @@ export function reAnclarSiEsAnuncio(concepto = {}, chunks = []) {
   const resolved = resolverYValidarTimestamp({
     ...concepto,
     chunk_id: String(best.entry.ch.id ?? best.entry.ch.chunk_id ?? ''),
+    chunk_ids: undefined,
     exact_quote: newQuote,
   }, chunks);
 
@@ -961,16 +318,13 @@ export async function extraerConceptos({ youtubeUrl, lessonOrder, lessonTitle, t
   }
 
   const chunksBlock = formatChunksForPrompt(chunks);
-  const transcriptSeconds = Math.max(...chunks.map((ch) => Number(ch.end_sec || ch.start_sec || 0)), 0);
-  const minConcepts = transcriptSeconds > 0 && transcriptSeconds < 15 * 60 ? 5 : 8;
-  const maxConcepts = transcriptSeconds > 0 && transcriptSeconds < 15 * 60 ? 8 : 15;
   const extractionRules = `Reglas IMPORTANTES:
-- Devuelve entre ${minConcepts} y ${maxConcepts} conceptos clave (mínimo ${minConcepts}).
-- Distribuye los conceptos a lo largo de TODO el video (inicio, medio y final), no solo al inicio.
+- Devuelve solo los conceptos que la transcripción respalde: pueden ser cero, uno o muchos. No rellenes.
+- Revisa toda la transcripción, no solo el inicio.
 - NO devuelvas timestamp_sec.
-- Para cada concepto devuelve chunk_id del bloque donde el profesor REALMENTE explica/desarrolla el concepto.
+- Para cada concepto devuelve chunk_ids: el bloque, o los bloques consecutivos, donde el profesor REALMENTE lo explica.
 - Ignora menciones breves en la introducción, agenda o saludo inicial. Elige el bloque donde el concepto se explica de verdad.
-- exact_quote debe ser una frase literal COPIADA del bloque elegido (substring real, misma lengua del bloque). NO traduzcas, NO parafrasees.
+- exact_quote debe ser una frase literal COPIADA de esos bloques (al menos 4 palabras, misma lengua). NO traduzcas, NO parafrasees, NO corrijas.
 - Usa una cita corta y anclable (ideal 8-20 palabras) que aparezca en un momento puntual de la explicación.
 - NO uses como exact_quote frases de ANUNCIO o intención ("vamos a ver/demostrar/explicar", "vamos de menos a más", "vas a aprender", "ahora veremos", "enseguida", "fíjense"). Busca la frase donde ya aparece la definición, fórmula, ejemplo o resultado.
 - evidence_type clasifica la cita: "definition", "demonstration", "example" o "result" SOLO si la frase YA contiene esa evidencia; usa "announcement" si es anuncio/intención. Una frase con "vamos a demostrar" es "announcement", nunca "demonstration".
@@ -994,46 +348,19 @@ Devuelve SOLO JSON con esta estructura exacta:
   "conceptos": [
     {
       "name": "string",
-      "chunk_id": "C1",
-      "exact_quote": "frase literal copiada del bloque elegido",
-      "evidence_type": "definition|demonstration|example|result|announcement",
-      "visual_ocr": "texto/descripcion visual si aplica o null"
+      "chunk_ids": ["C1", "C2"],
+      "exact_quote": "frase literal copiada de esos bloques",
+      "evidence_type": "definition|demonstration|example|result|announcement"
     }
   ]
 }
 ${extractionRules}`;
 
-  let parsed;
-  let usedMode;
-
-  if (openaiKey) {
-    try {
-      parsed = await callOpenAIJSON({
-        system: 'Eres un asistente que extrae conceptos pedagógicos de clases. Usa SOLO la transcripción proporcionada. Responde SOLO JSON válido. No inventes citas.',
-        user: promptUser,
-      });
-      usedMode = 'openai';
-    } catch (err) {
-      console.error('[aiService] OpenAI extraerConceptos falló:', err?.message || err);
-      throw new Error(`OpenAI falló al extraer conceptos: ${err?.message || String(err)}`);
-    }
-  } else if (geminiKey && ai) {
-    try {
-      const response = await ai.models.generateContent({
-        model: geminiModel,
-        contents: [{ role: 'user', parts: [{ text: promptUser }] }],
-        config: { responseMimeType: 'application/json' },
-      });
-      const text = response.text || '{}';
-      try { parsed = JSON.parse(text); } catch { const m = text.match(/\{[\s\S]*\}/); parsed = m ? JSON.parse(m[0]) : { resumen: '', conceptos: [] }; }
-      usedMode = 'gemini';
-    } catch (err) {
-      console.error('[aiService] Gemini extraerConceptos falló:', err?.message || err);
-      throw new Error(`Gemini falló al extraer conceptos: ${err?.message || String(err)}`);
-    }
-  } else {
-    throw new Error('No hay proveedor de IA configurado (OPENAI_API_KEY/GEMINI_API_KEY). No se permite mock cuando hay transcripción real pendiente de extracción.');
-  }
+  const parsed = await llm.completeJSON({
+    system: 'Eres un asistente que extrae conceptos pedagógicos de clases. Usa SOLO la transcripción proporcionada. Responde SOLO JSON válido. No inventes citas.',
+    user: promptUser,
+  });
+  const usedMode = llm.mode;
 
   const rawConceptos = Array.isArray(parsed?.conceptos) ? parsed.conceptos.map(normalizeConceptOutput) : [];
   // Filtro determinista de calidad: solo conceptos/técnicas reutilizables, no ejercicios/anécdotas.
@@ -1048,8 +375,8 @@ ${extractionRules}`;
     filteredRaw.push(c);
   }
 
-  // Validación determinista en código: la cita debe existir en la transcripción (chunk indicado o cualquier chunk)
-  const conceptosBase = resolveConceptsDeterministically(filteredRaw, chunks, { strict: true });
+  // Validación en código: la cita debe estar literal en los fragmentos que el modelo citó.
+  const conceptosBase = filteredRaw.map((c) => resolverYValidarTimestamp(c, chunks)).filter(Boolean);
 
   // Red de seguridad: si el LLM ancló el concepto a un anuncio, re-ubicamos la cita
   // en el momento en que realmente se desarrolla. Sin llamadas extra al proveedor.
@@ -1077,27 +404,12 @@ ${extractionRules}`;
       conceptos.push(anchored);
     }
   }
-  // Salvaguarda: si todo fueron anuncios, conservamos los descartados para no
-  // dejar la lección sin conceptos (mejor avisar que fallar el ingest).
-  if (conceptos.length === 0 && anchorDescartados.length) {
-    console.warn('[anchor] todos los conceptos eran anuncios; se conservan con aviso para no vaciar la lección');
-    conceptos.push(...anchorDescartados);
-    anchorWarnings.length = 0;
-    for (const c of anchorDescartados) {
-      anchorWarnings.push({ name: c.name, reason: 'anunciado pero sin desarrollo posterior claro' });
-    }
-    anchorDescartados.length = 0;
-  }
-
   console.log(`[extract] mode=${usedMode} chunks=${chunks.length} raw=${rawConceptos.length} validos=${conceptos.length} reanchored=${anchorReanchored} dropped=${anchorDescartados.length} warnings=${anchorWarnings.length}`);
-  if (conceptos.length === 0) {
-    throw new Error('El LLM no devolvió conceptos con citas verificables en la transcripción real (todos fueron descartados por validación).');
-  }
-
   return {
     mode: usedMode,
     resumen: String(parsed?.resumen || ''),
     conceptos,
+    warning: conceptos.length ? null : 'No se encontraron conceptos con evidencia literal en la transcripción.',
     chunks_used: chunks.length,
     anchor_reanchored: anchorReanchored,
     anchor_dropped: anchorDescartados.length,
@@ -1223,23 +535,9 @@ Reglas IMPORTANTES:
 Devuelve SOLO JSON:
 {"relations":[{"prerequisite_id":"...","dependent_id":"...","justification":"...","confidence":0.85}]}`;
 
-  let parsed;
-  let usedMode;
-  if (openaiKey) {
-    parsed = await callOpenAIJSON({ system, user });
-    usedMode = 'openai';
-  } else if (geminiKey && ai) {
-    const response = await ai.models.generateContent({
-      model: geminiModel,
-      contents: [{ role: 'user', parts: [{ text: `${system}\n\n${user}` }] }],
-      config: { responseMimeType: 'application/json' },
-    });
-    const text = response.text || '{}';
-    try { parsed = JSON.parse(text); } catch { const m = text.match(/\{[\s\S]*\}/); parsed = m ? JSON.parse(m[0]) : {}; }
-    usedMode = 'gemini';
-  } else {
-    return { relations: [], mode: 'deterministic' };
-  }
+  if (!llm.available) return { relations: [], mode: 'deterministic' };
+  const parsed = await llm.completeJSON({ system, user });
+  const usedMode = llm.mode;
 
   const raw = Array.isArray(parsed?.relations)
     ? parsed.relations
@@ -1326,7 +624,7 @@ export async function indexarClaseYouTube({ youtubeUrl, lessonOrder, lessonTitle
     return extraerConceptos({ youtubeUrl, lessonOrder, lessonTitle, transcriptChunks });
   }
   // Sin transcripción real: NO inventar/mockear para ingest real.
-  throw new Error('indexarClaseYouTube requiere transcriptChunks reales. Usa obtenerTranscripcionYouTube() + extraerConceptos().');
+  throw new Error('indexarClaseYouTube requiere transcriptChunks reales. Usa extraerConceptos().');
 }
 
 const CONCEPT_KEYWORDS = {
@@ -1550,7 +848,7 @@ export async function generarPregunta(
   const boardDependent = !visualOcr && boardDependentQuote(quote);
 
   // Mock/fallback determinista
-  if (!openaiKey && !(geminiKey && ai)) {
+  if (!llm.available) {
     return buildMockQuestion({ concepto, domainProfile, probeType: chosenProbe, lastFlaw });
   }
 
@@ -1591,17 +889,7 @@ ${difficultyRules(difficultyLevel).map((r) => `- ${r}`).join('\n')}
 ${boardDependent ? `- La cita depende de la pizarra/figura ("estas expresiones", "como vemos aquí", etc.) y NO hay visual_ocr. NO inventes un problema verbal desligado: formula una pregunta conceptual/operativa basada en el nombre del concepto y el CONTEXTO REAL de la clase.` : ''}`;
 
   try {
-    let parsed;
-    if (openaiKey) {
-      parsed = await callOpenAIJSON({ system, user });
-    } else {
-      const response = await ai.models.generateContent({
-        model: geminiModel,
-        contents: [{ role: 'user', parts: [{ text: `${system}\n\n${user}` }] }],
-        config: { responseMimeType: 'application/json' },
-      });
-      parsed = JSON.parse(response.text || '{}');
-    }
+    const parsed = await llm.completeJSON({ system, user });
 
     const probe = ['application', 'error_spot', 'transfer'].includes(parsed.probe_type) ? parsed.probe_type : chosenProbe;
     const numericTarget = coerceNumericTarget(parsed.numeric_target);
@@ -1691,7 +979,7 @@ export async function evaluarTurnoAgentico({
     };
   };
 
-  if (!openaiKey && !(geminiKey && ai)) {
+  if (!llm.available) {
     return mockEval();
   }
 
@@ -1740,17 +1028,7 @@ Reglas de decisión:
 - Si numeric_target no es null y student_claim coincide numéricamente con expected_claim (tolerancia 0.01), verdict debe ser "correct" en ese criterio numérico y el feedback debe ser coherente.`;
 
   try {
-    let parsed;
-    if (openaiKey) {
-      parsed = await callOpenAIJSON({ system, user });
-    } else {
-      const response = await ai.models.generateContent({
-        model: geminiModel,
-        contents: [{ role: 'user', parts: [{ text: `${system}\n\n${user}` }] }],
-        config: { responseMimeType: 'application/json' },
-      });
-      parsed = JSON.parse(response.text || '{}');
-    }
+    const parsed = await llm.completeJSON({ system, user });
 
     let verdict = ['correct', 'partial', 'wrong'].includes(parsed.verdict) ? parsed.verdict : 'wrong';
     const studentClaim = String(parsed.student_claim ?? (studentClaimNum !== null ? String(studentClaimNum) : String(studentAnswer || '').slice(0, 120)));
@@ -1810,7 +1088,7 @@ Reglas de decisión:
       followup_question: followupQuestion,
       evidence: eAfter,
       uncertainty,
-      mode: openaiKey ? 'openai' : 'gemini',
+      mode: llm.mode,
     };
   } catch (err) {
     console.warn('[aiService] evaluarTurnoAgentico falló, usando mock:', err.message);

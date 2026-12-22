@@ -61,9 +61,10 @@
   }
 
   async function api(path, options = {}) {
+    const token = await storageGet('aulatrace_token');
     const res = await fetch(`${API_BASE}${path}`, {
-      headers: { 'Content-Type': 'application/json' },
       ...options,
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -373,7 +374,7 @@
       await refresh();
       actionStatus.textContent = `Relaciones recalculadas: ${result.edges_created ?? 0} conexiones (${result.candidates ?? 0} candidatos · modo ${result.mode || '—'}).`;
     } catch (e) {
-      actionStatus.textContent = `Error al recalcular relaciones: ${e.message}`;
+      actionStatus.textContent = e.message;
     } finally {
       btn.disabled = false;
     }

@@ -149,6 +149,10 @@ function beginTabAudioCapture(tabId, meta = {}) {
     return Promise.reject(new Error('Esta página no se puede grabar. Abre la clase en una pestaña web normal (http/https).'));
   }
 
+  if (/^https?:\/\/([^/]+\.)?(youtube\.com|youtube-nocookie\.com|youtu\.be)\//i.test(url)) {
+    return Promise.reject(new Error('No se graba audio de YouTube (sus condiciones no lo permiten). Sube el archivo .vtt/.srt de la clase.'));
+  }
+
   return new Promise((resolve, reject) => {
     let settled = false;
     const done = (fn, val) => { if (!settled) { settled = true; fn(val); } };
