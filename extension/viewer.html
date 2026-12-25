@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lector PDF · Connected Reading</title>
+  <link rel="stylesheet" href="labels.css" />
+  <link rel="stylesheet" href="viewer.css" />
+  <link rel="stylesheet" href="textlayer.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <h1>Lector PDF</h1>
+    <button id="open" class="btn primary">Abrir PDF…</button>
+    <h2>En este documento</h2>
+    <div id="marks" class="list"></div>
+    <h2>Documentos</h2>
+    <div id="documents" class="list"></div>
+  </aside>
+
+  <main class="reader">
+    <div class="toolbar" role="toolbar" aria-label="Controles de lectura">
+      <button id="prev" class="btn" aria-label="Página anterior">◀</button>
+      <input id="pageNumber" type="number" min="1" aria-label="Número de página" />
+      <span id="pageCount"></span>
+      <button id="next" class="btn" aria-label="Página siguiente">▶</button>
+      <button id="zoomOut" class="btn" aria-label="Alejar">−</button>
+      <span id="zoom"></span>
+      <button id="zoomIn" class="btn" aria-label="Acercar">+</button>
+      <strong id="title"></strong>
+    </div>
+    <div id="notice" class="notice" role="status" aria-live="polite"></div>
+    <div id="access"></div>
+    <div id="stage">
+      <p id="empty">Abre uno o varios PDF. Los archivos se quedan en tu equipo.</p>
+      <div id="sheet" hidden>
+        <div id="gutter"></div>
+        <div id="page">
+          <canvas id="canvas"></canvas>
+          <div id="highlights" class="highlights" aria-hidden="true"></div>
+          <div id="text" class="textLayer"></div>
+        </div>
+      </div>
+    </div>
+  </main>
+  <div id="popover" role="dialog" hidden></div>
+
+  <script src="common.js"></script>
+  <script type="module" src="viewer.js"></script>
+</body>
+</html>

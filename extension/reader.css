@@ -1,0 +1,12 @@
+/* Contenedor de PDFViewer (debe estar posicionado) sobre la base de viewer.css. */
+#frame { flex: 1; position: relative; background: #090b0f; }
+#viewerContainer { position: absolute; inset: 0; overflow: auto; }
+/* viewer.css usa border-box; PDF.js calcula el tamaño de sus páginas sin contar el borde. */
+.pdfViewer, .pdfViewer * { box-sizing: content-box; }
+.pdfViewer .page { position: relative; }
+.highlights { z-index: 3; }
+.highlights .chip { right: calc(100% + 6px); pointer-events: auto; white-space: nowrap; }
+.toolbar input[type="search"] { width: 150px; margin-left: 8px; }
+#download { margin-left: auto; }
+#openPanel { display: inline-flex; align-items: center; gap: 5px; margin-right: 6px; }
+.toolbar { flex-wrap: wrap; }

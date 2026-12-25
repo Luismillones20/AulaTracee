@@ -3,40 +3,70 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const read = (f) => fs.readFileSync(new URL(`../../extension/${f}`, import.meta.url), 'utf-8');
+const file = (name) => new URL(`../../extension/${name}`, import.meta.url);
+const read = (name) => fs.readFileSync(file(name), 'utf-8');
 
-test('el parser lee VTT y SRT', () => {
-  const window = {};
-  vm.runInNewContext(read('transcriptParser.js'), { window });
-  const parse = window.AulaTraceTranscript.parseSubtitleFile;
-  const vtt = parse('WEBVTT\n\n00:01:05.000 --> 00:01:09.500\n<i>Hola</i> clase\n');
-  const srt = parse('1\n00:00:02,000 --> 00:00:04,000\nUno\n');
-  assert.deepEqual([vtt[0].start_sec, vtt[0].end_sec, vtt[0].content], [65, 69, 'Hola clase']);
-  assert.deepEqual([srt[0].start_sec, srt[0].content], [2, 'Uno']);
+test('manifest MV3 con archivos existentes y permisos mínimos', () => {
+  const manifest = JSON.parse(read('manifest.json'));
+  assert.equal(manifest.manifest_version, 3);
+  for (const name of [manifest.background.service_worker, manifest.side_panel.default_path]) assert.ok(fs.existsSync(file(name)), name);
+  assert.equal(manifest.host_permissions, undefined, 'no habla con ningún servidor');
+  assert.equal(manifest.content_scripts, undefined);
 });
 
-test('no se graba audio de YouTube', async () => {
-  const on = { addListener() {} };
-  let requested = 0;
-  const chrome = {
-    sidePanel: { setPanelBehavior: async () => {} },
-    contextMenus: { create() {}, onClicked: on },
-    runtime: { onInstalled: on, onStartup: on, onMessage: on },
-    action: { onClicked: on },
-    commands: { onCommand: on },
-    tabCapture: { getMediaStreamId() { requested++; } },
-  };
-  const ctx = vm.createContext({ chrome, console });
-  vm.runInContext(read('background.js'), ctx);
-  for (const url of ['https://www.youtube.com/watch?v=x', 'https://youtu.be/x', 'https://m.youtube.com/watch?v=x']) {
-    await assert.rejects(ctx.beginTabAudioCapture(1, { url }), /YouTube/);
-  }
-  assert.equal(requested, 0);
-  ctx.beginTabAudioCapture(1, { url: 'https://zoom.us/rec/1' });
-  assert.equal(requested, 1);
+test('el código de la extensión no depende de un servidor', () => {
+  const scripts = fs.readdirSync(file('.'), { recursive: true })
+    .filter((n) => /\.(js|html|json)$/.test(n) && !n.startsWith('vendor'));
+  for (const name of scripts) assert.doesNotMatch(read(name), /localhost|Authorization|Bearer|\bfetch\(['"`]http/, name);
 });
 
-test('el panel no define la misma función dos veces', () => {
-  const names = [...read('sidepanel.js').matchAll(/^(?:async )?function (\w+)/gm)].map((m) => m[1]);
-  assert.deepEqual(names.filter((n, i) => names.indexOf(n) !== i), []);
+test('el visor PDF solo toma documentos abiertos directamente, no los incrustados', () => {
+  const { mime_types_handler: handlers } = JSON.parse(read('manifest.json'));
+  assert.deepEqual(handlers, { 'application/pdf': { handler_url: 'reader.html' } });
+  assert.ok(fs.existsSync(file('reader.html')));
+});
+
+test('la preferencia del visor PDF está activa por defecto y se reaplica tal como se guardó', async () => {
+  const stored = {};
+  const applied = [];
+  const context = vm.createContext({
+    chrome: { storage: { local: { get: async () => stored, set: async (v) => Object.assign(stored, v) } } },
+    browser: { mimeHandler: { setMimeHandlerOptions: async (type, options) => applied.push([type, options.enabled]) } },
+  });
+  vm.runInContext(read('mime.js'), context);
+  await context.pdfReader.apply();
+  await context.pdfReader.set(false);
+  await context.pdfReader.apply();
+  assert.deepEqual(applied, [['application/pdf', true], ['application/pdf', false], ['application/pdf', false]]);
+});
+
+async function capture({ injected, info = {} }) {
+  let click;
+  const saved = [];
+  const event = { addListener() {} };
+  vm.runInNewContext(read('background.js'), {
+    console,
+    importScripts() {},
+    chrome: {
+      runtime: { onInstalled: event, onStartup: event },
+      contextMenus: { onClicked: { addListener: (f) => { click = f; } } },
+      sidePanel: { setPanelBehavior() {}, open: async () => {} },
+      scripting: { executeScript: async () => { if (injected === null) throw new Error('bloqueada'); return [{ result: injected }]; } },
+      storage: { session: { set: async (v) => saved.push(v) } },
+    },
+  });
+  await click({ menuItemId: 'connected-reading-save', selectionText: 'una sola línea', pageUrl: 'https://example.org/', ...info }, { id: 1, title: 'Página' });
+  return saved.map((s) => ({ ...s.draft }));
+}
+
+test('la selección queda como borrador con título y URL', async () => {
+  assert.deepEqual(await capture({ injected: 'dos\nlíneas' }), [{ selectedText: 'dos\nlíneas', url: 'https://example.org/', title: 'Página' }]);
+});
+
+test('en páginas protegidas usa selectionText', async () => {
+  assert.equal((await capture({ injected: null }))[0].selectedText, 'una sola línea');
+});
+
+test('ignora otros menús', async () => {
+  assert.deepEqual(await capture({ injected: 'x', info: { menuItemId: 'otro' } }), []);
 });

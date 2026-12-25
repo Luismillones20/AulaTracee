@@ -2,3 +2,15 @@ node_modules/
 .env
 .DS_Store
 *.log
+
+# restos locales del producto anterior (modelos y audios); ver README
+backend/transcriber/.venv/
+backend/transcriber/models/
+backend/transcriber/audio/
+backend/transcriber/__pycache__/
+
+# respaldos locales
+backups/
+
+# paquete distribuible
+dist/

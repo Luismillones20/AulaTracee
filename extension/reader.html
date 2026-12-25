@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Connected Reading</title>
+  <link rel="stylesheet" href="vendor/pdfjs/pdf_viewer.css" />
+  <link rel="stylesheet" href="labels.css" />
+  <link rel="stylesheet" href="viewer.css" />
+  <link rel="stylesheet" href="reader.css" />
+</head>
+<body>
+  <main class="reader">
+    <div class="toolbar" role="toolbar" aria-label="Controles de lectura">
+      <button id="openPanel" class="btn" title="Abrir el panel de Connected Reading">
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="2" /><path d="M10 2.5v11" /></svg>
+        Panel
+      </button>
+      <button id="prev" class="btn" aria-label="Página anterior">◀</button>
+      <input id="pageNumber" type="number" min="1" aria-label="Número de página" />
+      <span id="pageCount"></span>
+      <button id="next" class="btn" aria-label="Página siguiente">▶</button>
+      <button id="zoomOut" class="btn" aria-label="Alejar">−</button>
+      <span id="zoom"></span>
+      <button id="zoomIn" class="btn" aria-label="Acercar">+</button>
+      <input id="find" type="search" placeholder="Buscar (Intro)" aria-label="Buscar en el documento" />
+      <span id="findCount" role="status"></span>
+      <strong id="title"></strong>
+      <button id="download" class="btn">Descargar</button>
+      <button id="native" class="btn" title="Este documento, en el visor PDF de Chrome">Visor de Chrome</button>
+    </div>
+    <div id="notice" class="notice" role="status" aria-live="polite">Cargando…</div>
+    <div id="frame"><div id="viewerContainer" tabindex="0"><div id="viewer" class="pdfViewer"></div></div></div>
+  </main>
+  <div id="popover" role="dialog" hidden></div>
+
+  <script src="common.js"></script>
+  <script src="mime.js"></script>
+  <script type="module" src="reader.js"></script>
+</body>
+</html>

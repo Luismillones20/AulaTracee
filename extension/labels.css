@@ -1,0 +1,7 @@
+/* Color de cada label: se deriva siempre del label, no se guarda. */
+.IDEA_CONTEXT { --tone: #f5d547; }
+.SUPPORTS, .SUPPORTED { --tone: #3ddc84; }
+.CONTRADICTS, .CHALLENGED { --tone: #ff6b6b; }
+.OPEN_QUESTION { --tone: #5aa2ff; }
+.TENSION { --tone: #ff9f43; }
+.UNTESTED { --tone: #9aa3b2; }

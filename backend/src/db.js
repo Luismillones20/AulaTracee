@@ -1,18 +1,9 @@
-import dotenv from 'dotenv';
+import 'dotenv/config';
 import pg from 'pg';
 
-dotenv.config();
-
-const { Pool } = pg;
-
-export const pool = new Pool({
+// El nombre "aulatrace" de la base es heredado: cambiarlo obligaría a recrear el volumen.
+export const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL || 'postgres://postgres:postgres@localhost:5433/aulatrace',
 });
 
-export async function query(text, params) {
-  return pool.query(text, params);
-}
-
-export async function closePool() {
-  await pool.end();
-}
+export const query = (text, params) => pool.query(text, params);

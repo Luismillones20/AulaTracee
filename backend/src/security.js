@@ -6,7 +6,7 @@ const sha = (v) => createHash('sha256').update(v).digest();
 // CORS solo para la extensión + token obligatorio en todo salvo /health.
 export function security({ token, extensionOrigin = '' } = {}) {
   if (!token || token.length < 32) {
-    throw new Error('Falta AULATRACE_TOKEN (mínimo 32 caracteres) en backend/.env. Genera uno con: node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"');
+    throw new Error('Falta CONNECTED_READING_TOKEN (mínimo 32 caracteres) en backend/.env. Genera uno con: node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"');
   }
   const expected = sha(`Bearer ${token}`);
   // Sin EXTENSION_ORIGIN se admite cualquier extensión; el token sigue siendo obligatorio.
@@ -25,7 +25,7 @@ export function security({ token, extensionOrigin = '' } = {}) {
     (req, res, next) => {
       if (req.method === 'GET' && req.path === '/health') return next();
       if (timingSafeEqual(sha(req.headers.authorization || ''), expected)) return next();
-      res.status(401).json({ error: 'Token ausente o incorrecto. Pégalo en el panel de AulaTrace.' });
+      res.status(401).json({ error: 'Token ausente o incorrecto. Pégalo en el panel de Connected Reading.' });
     },
   ];
 }
